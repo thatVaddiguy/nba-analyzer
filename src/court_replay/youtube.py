@@ -89,6 +89,9 @@ def _friendly(exc: Exception) -> YouTubeError:
             "browser's YouTube cookies to cookies.txt, put it in the data folder and set "
             "COURT_REPLAY_YTDLP_COOKIES=/data/cookies.txt, or use Live overlay → Screen / tab "
             "with the video playing in another tab.")
+    if "not made this video available in your country" in text or "geo restriction" in text.lower():
+        return YouTubeError("That video is blocked in the server's country. Download it on a machine where it "
+                            "plays and upload the file with “Broadcast footage” instead.")
     if "Private video" in text or "members-only" in text.lower():
         return YouTubeError("That video is private or members-only.")
     if any(k in text for k in ("Failed to resolve", "Name or service not known", "timed out",

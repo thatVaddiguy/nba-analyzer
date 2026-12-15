@@ -53,6 +53,11 @@ class ExtractOptions:
     away_name: str = "Away"
     detector_size: str = "nano"
     home_attacks: str | None = None
+    auto_calibrate: bool = False  # find the court automatically (no clicks needed)
+    reanchor_s: float = 8.0  # with auto_calibrate: re-check the fit this often
+
+
+AUTO_MIN_GAP_S = 1.0  # manual keyframes this close override automatic ones
 
 
 def _noop(fraction: float, message: str) -> None:  # pragma: no cover
@@ -61,7 +66,7 @@ def _noop(fraction: float, message: str) -> None:  # pragma: no cover
 
 def extract(
     video: Path,
-    cal: Calibration,
+    cal: Calibration | None,
     out: Path,
     opts: ExtractOptions | None = None,
     progress: Callable[[float, str], None] = _noop,
@@ -75,10 +80,16 @@ def extract(
     b = info["n_frames"] if opts.end in (None, "") else min(info["n_frames"], int(round(float(opts.end) * vfps)))
     if b <= a:
         raise ValueError("empty time window")
-    if not cal.usable():
+    auto = opts.auto_calibrate or cal is None
+    if cal is None:
+        cal = Calibration(vfps, [])
+    if not auto and not cal.usable():
         problems = "; ".join(f"frame {k.frame}: {k.problem}" for k in cal.keyframes)
         raise ValueError(f"no usable calibration keyframe ({problems})")
     fps = vfps / stride
+    reanchor = max(1, int(round(opts.reanchor_s * vfps / stride)))
+    auto_kfs: list = []
+    state = {"last": -10**9, "G": None}  # last auto index; running court->image estimate
     detector = detector or RFDetrDetector(size=opts.detector_size)
 
     # ---- pass 1: motion + detections + shirt colours -------------------------
@@ -105,7 +116,27 @@ def extract(
             mine = mine.assign(frame=idx)
             det_tables.append(mine)
             motions[idx] = motion.step(image, people)
+            if auto:
+                _auto_anchor(idx, src, image, people)
         batch.clear()
+
+    def _auto_anchor(idx, src, image, people):
+        """Calibrate from the picture at the start, after a cut, and every `reanchor`."""
+        from .autocal import auto_keyframe
+
+        m = motions[idx]
+        if state["G"] is not None and m is not None:
+            state["G"] = m @ state["G"]
+        else:
+            state["G"] = None
+        cut = idx == 0 or m is None
+        if not cut and idx - state["last"] < reanchor:
+            return
+        state["last"] = idx  # also after a failure: don't retry every frame
+        kf = auto_keyframe(image, src, people, prior=None if cut else state["G"])
+        if kf is not None:
+            auto_kfs.append(kf)
+            state["G"] = kf.homography
 
     for src, image in iter_frames(video, a, b, stride):
         source_frames.append(src)
@@ -126,12 +157,16 @@ def extract(
     progress(0.82, "Mapping image to court")
     anchors, rim_px = {}, {}
     src_index = np.array(source_frames)
-    for kf in cal.usable():
+    if auto_kfs:
+        cal = cal.merged_with(auto_kfs, min_gap=int(round(AUTO_MIN_GAP_S * vfps)))
+    for kf in sorted(cal.usable(), key=lambda k: k.source != "auto"):  # manual last: it wins
         i = int(np.argmin(np.abs(src_index - kf.frame)))
         if abs(src_index[i] - kf.frame) <= stride:
             anchors[i] = kf.H
             rim_px[i] = kf.rims()
     if not anchors:
+        if auto:
+            raise ValueError("could not find the court automatically in this window: calibrate a frame by hand")
         raise ValueError("no calibration keyframe lies inside the extraction window")
     H, rims = chain_homographies(n, motions, anchors, rim_px)
     mapped = np.array([h is not None for h in H])

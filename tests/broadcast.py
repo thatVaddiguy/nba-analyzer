@@ -16,7 +16,7 @@ import numpy as np
 import pandas as pd
 
 from court_replay.extract import homography
-from court_replay.extract.court_model import LANDMARKS
+from court_replay.extract.court_model import LANDMARKS, court_polylines
 from court_replay.synthetic import synthetic_clip
 
 W, H = 960, 540
@@ -28,6 +28,24 @@ def base_homography() -> np.ndarray:
     court = np.array([[-47, -25], [47, -25], [47, 25], [-47, 25]], float)
     image = np.array([[150, 120], [810, 120], [940, 500], [20, 500]], float)
     return homography.fit(court, image)
+
+
+def camera_homography(pan_deg: float = 0.0, tilt_deg: float = 22.0, focal: float = 900.0,
+                      position=(0.0, 62.0, 30.0), size=(W, H)) -> np.ndarray:
+    """court (ft) -> image (px) for a pinhole camera that pans, tilts and zooms.
+
+    `position` is in court feet (x, y, z): the default is a camera in the stands
+    behind the near sideline, level with the halfway line, 30 ft up.
+    """
+    p, t = np.radians(pan_deg), np.radians(tilt_deg)
+    fwd = np.array([np.sin(p) * np.cos(t), -np.cos(p) * np.cos(t), -np.sin(t)])
+    right = np.array([np.cos(p), np.sin(p), 0.0])
+    up = np.cross(fwd, right)
+    R = np.vstack([right, -up, fwd])  # camera axes: x right, y down, z forward
+    C = np.asarray(position, float)
+    K = np.array([[focal, 0, size[0] / 2], [0, focal, size[1] / 2], [0, 0, 1]])
+    Hc = K @ np.c_[R[:, 0], R[:, 1], -R @ C]
+    return Hc / Hc[2, 2]
 
 
 def pan(t: int, speed: float = 1.5) -> np.ndarray:
@@ -48,28 +66,39 @@ def _floor_texture(scale: int = 10) -> tuple[np.ndarray, np.ndarray]:
     def P(x, y):
         return int((x + 67) * scale), int((y + 40) * scale)
 
-    cv2.rectangle(img, P(-47, -25), P(47, 25), (255, 255, 255), 3)
-    cv2.line(img, P(0, -25), P(0, 25), (255, 255, 255), 3)
-    for s in (-1, 1):
-        cv2.rectangle(img, P(s * 47, -8), P(s * 28, 8), (255, 255, 255), 3)
+    for line in court_polylines(0.25):
+        pts = np.array([P(x, y) for x, y in line], np.int32)
+        cv2.polylines(img, [pts], False, (255, 255, 255), 3, cv2.LINE_AA)
     # texture pixel -> court ft
     T = np.array([[1 / scale, 0, -67], [0, 1 / scale, -40], [0, 0, 1]], float)
     return img, T
 
 
+def frame_homography(f: int, pan_speed: float = 1.5, shots=None) -> np.ndarray:
+    """The true court->image homography of frame `f` (see `render`)."""
+    start, H0 = 0, base_homography()
+    for s0, Hs in shots or []:
+        if f >= s0:
+            start, H0 = s0, Hs
+    return pan(f - start, pan_speed) @ H0
+
+
 def render(out: Path, seconds: float = 2.0, fps: float = 25.0, seed: int = 0, pan_speed: float = 1.5,
-           skip: float = 0.0, fourcc: str = "mp4v"):
-    """Write the video; `skip` drops the first seconds (frame numbers restart at 0)."""
+           skip: float = 0.0, fourcc: str = "mp4v", shots=None):
+    """Write the video; `skip` drops the first seconds (frame numbers restart at 0).
+
+    `shots` is a list of (first_frame, court->image homography): a hard cut to
+    another camera view at each first_frame (the pan restarts there).
+    """
     first = int(round(skip * fps))
     clip = synthetic_clip(seconds=seconds + skip, fps=fps, seed=seed)
     tex, T = _floor_texture()
-    H0 = base_homography()
     writer = cv2.VideoWriter(str(out), cv2.VideoWriter_fourcc(*fourcc), fps, (W, H))
     boxes, truth = [], []
     roles = clip.track_table().set_index("track_id").role
     for src in range(first, clip.meta.n_frames):
         f = src - first
-        Hf = pan(f, pan_speed) @ H0
+        Hf = frame_homography(f, pan_speed, shots)
         frame = cv2.warpPerspective(tex, Hf @ T, (W, H), borderValue=(30, 30, 30))
         rows = clip.frames.loc[clip.frames.frame == src].copy()
         feet = homography.apply(Hf, rows[["x", "y"]].to_numpy())

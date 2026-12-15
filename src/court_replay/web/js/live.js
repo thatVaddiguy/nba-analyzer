@@ -19,7 +19,7 @@ export async function openLive(root, start = null) {
     procW: PROC_W, procH: 540, calibrating: false, calPoints: {}, calActive: landmarks[0]?.name, calImage: null,
     recording: false, selected: null, serverStream: false, streamBitmap: null, bitmapP: Promise.resolve(), notice: '', onPaused: null,
     show: { boxes: true, labels: 'speed', lines: true, rings: true, lanes: false, trails: true, radar: true, hull: false },
-    trails: new Map(),
+    trails: new Map(), auto: caps.autocal !== false,
   };
   let alive = true;
 
@@ -46,7 +46,7 @@ export async function openLive(root, start = null) {
     if (S.ws && S.ws.readyState <= 1) return S.ws;
     const ws = new WebSocket(`${location.protocol === 'https:' ? 'wss' : 'ws'}://${location.host}/ws/live`);
     ws.binaryType = 'arraybuffer';
-    ws.onopen = () => setStatus('connected', 'ok');
+    ws.onopen = () => { setStatus('connected', 'ok'); if (S.auto) ws.send(JSON.stringify({ type: 'autocalibrate', on: true })); };
     ws.onclose = () => { setStatus('offline', 'bad'); S.waiting = false; };
     ws.onmessage = async (ev) => {
       if (typeof ev.data !== 'string') {
@@ -66,6 +66,10 @@ export async function openLive(root, start = null) {
         S.fpsTimes.push(now);
         while (S.fpsTimes.length && now - S.fpsTimes[0] > 2000) S.fpsTimes.shift();
         updateTrails(msg);
+        if (msg.recalibrated) {
+          const why = { start: 'Court found', cut: 'Camera cut: court found again', check: 'Court re-checked' }[msg.recalibrated.after] || 'Court found';
+          if (msg.recalibrated.after !== 'check') toast(`${why} automatically (score ${msg.recalibrated.score.toFixed(2)})`, 'ok', 2500);
+        }
         renderSide();
       } else if (msg.type === 'error') {
         toast(msg.detail, 'error', 9000);
@@ -78,6 +82,8 @@ export async function openLive(root, start = null) {
         renderControls();
       } else if (msg.type === 'paused') {
         S.bitmapP.then(() => { const f = S.onPaused; S.onPaused = null; if (f) f(); });
+      } else if (msg.type === 'autocalibrate') {
+        S.auto = msg.on; renderControls();
       } else if (msg.type === 'calibrated') {
         toast(`Calibrated${msg.error_ft !== null ? ` (±${msg.error_ft} ft)` : ''}. Tracking on.`, 'ok');
       } else if (msg.type === 'saved') {
@@ -232,6 +238,7 @@ export async function openLive(root, start = null) {
     else if (S.result) drawOverlay(s, ox, oy);
     drawRadar();
     banner.textContent = S.notice && !S.calibrating ? S.notice : !S.source ? 'Pick a source below to start.' : S.calibrating ? 'Calibrating: pick a landmark on the right, click it in the picture. 4+ points, spread out.' :
+      S.result && !S.result.calibrated && S.auto ? 'Looking for the court lines… (or press “Calibrate” to click them)' :
       S.result && !S.result.calibrated ? 'Detecting. Press “Calibrate” to map the picture onto the court and turn on tracking and stats.' : '';
     banner.classList.toggle('hidden', !banner.textContent);
     requestAnimationFrame(frame);
@@ -512,6 +519,10 @@ export async function openLive(root, start = null) {
         el('span', { class: 'sep' }),
         S.calibrating ? el('button', { class: 'btn primary', onclick: applyCalibration }, '✓ Apply calibration') :
           el('button', { class: 'btn primary', onclick: startCalibration, disabled: !S.source }, '⌖ Calibrate'),
+        caps.autocal ? el('button', {
+          class: `btn ${S.auto ? 'on' : ''}`, onclick: () => send({ type: 'autocalibrate', on: !S.auto }),
+          title: 'Find the court lines automatically at the start, after camera cuts and every few seconds. A hand calibration still wins.',
+        }, S.auto ? '✨ Auto court: on' : '✨ Auto court: off') : null,
         S.calibrating ? el('button', { class: 'btn ghost', onclick: () => { S.calibrating = false; if (S.serverStream && S.paused) { S.paused = false; send({ type: 'resume' }); } renderControls(); renderSide(); } }, 'Cancel') : null,
         el('button', { class: `btn ${S.recording ? 'recording' : ''}`, disabled: !S.source, onclick: () => send({ type: 'record', on: !S.recording }), title: 'Record tracking for the replay viewer' }, S.recording ? '■ Recording' : '● Record'),
         el('button', { class: 'btn', onclick: () => send({ type: 'save', title: `Live ${new Date().toLocaleString()}` }), title: 'Save what was recorded as a clip' }, '💾 Save clip'),
@@ -547,6 +558,8 @@ export async function openLive(root, start = null) {
       side.replaceChildren(body);
       return;
     }
+    if (r.calib) body.append(el('div', { class: 'calib-line' }, el('small', {}, 'Court: '),
+      el('b', {}, r.calib.source === 'auto' ? `found automatically${r.calib.score != null ? ` (${r.calib.score.toFixed(2)})` : ''}` : r.calib.source === 'manual' ? 'calibrated by hand' : 'not found yet')));
     const st = r.stats;
     const hp = st.possession.home; const ap = st.possession.away;
     body.append(

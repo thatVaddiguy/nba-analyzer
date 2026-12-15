@@ -181,7 +181,7 @@ def create_app() -> FastAPI:
             video = False
         live = ok or LIVE_DETECTOR_FACTORY is not None
         yt_ok, yt_why = youtube.available()
-        return {"extract": ok, "extract_detail": why, "live": live, "video": video,
+        return {"extract": ok, "extract_detail": why, "live": live, "video": video, "autocal": True,
                 "youtube": yt_ok, "youtube_detail": yt_why, "version": __version__}
 
     @app.get("/api/clips")
@@ -351,6 +351,8 @@ def create_app() -> FastAPI:
             raise HTTPException(400, f"could not open video: {exc}") from exc
         info.update({"id": vid, "filename": file.filename, "file": target.name})
         (folder / "info.json").write_text(json.dumps(info))
+        # Calibrate in the background so the video is ready to analyse.
+        info["autocal_job"] = _start_autocal_job(folder, info)["id"]
         return info
 
     @app.post("/api/videos/youtube")
@@ -379,12 +381,21 @@ def create_app() -> FastAPI:
                 job["progress"], job["message"] = round(float(fraction), 3), message
 
             try:
-                got = youtube.download(url, folder, progress)
+                got = youtube.download(url, folder, lambda f, m: progress(0.75 * f, m))
                 info = probe(got["path"])
                 info.update({"id": vid, "filename": got["title"], "file": got["path"].name,
                              "source_url": got["webpage_url"], "source": "youtube"})
                 (folder / "info.json").write_text(json.dumps(info))
-                job.update(state="done", progress=1.0, message="Downloaded", video_id=vid, title=got["title"])
+                job["title"] = got["title"]
+                # Calibration step: find the court so the video is ready to analyse.
+                try:
+                    result = _autocalibrate(folder, info, lambda f, m: progress(0.75 + 0.25 * f, m))
+                except Exception:  # noqa: BLE001 - the download itself succeeded
+                    traceback.print_exc()
+                    result = None
+                job.update(state="done", progress=1.0, video_id=vid, title=got["title"], calibration=result,
+                           message="Downloaded and calibrated" if result and result["found"] else
+                           "Downloaded (no court found automatically: calibrate by hand)")
             except Exception as exc:  # noqa: BLE001
                 shutil.rmtree(folder, ignore_errors=True)
                 if not isinstance(exc, youtube.YouTubeError):
@@ -393,6 +404,79 @@ def create_app() -> FastAPI:
 
         _downloads.submit(run)
         return job
+
+    def _autocalibrate(folder: Path, info: dict, progress, every_s: float = 4.0, start: float = 0.0,
+                       end: float | None = None) -> dict:
+        """Find the court in sampled frames and merge the keyframes into calibration.json.
+
+        Clicked (manual) keyframes are kept and win over automatic ones within a second.
+        """
+        from .extract.autocal import calibrate_video
+        from .extract.calibration import Calibration
+
+        fps = float(info["fps"])
+        found, tried = calibrate_video(folder / info["file"], int(info["n_frames"]), fps, every_s, start, end,
+                                       progress=progress)
+        path = folder / "calibration.json"
+        old = Calibration.from_json(json.loads(path.read_text())).keyframes if path.exists() else []
+        a = int(round(start * fps))
+        b = int(info["n_frames"]) if end in (None, "") else int(round(float(end) * fps))
+        manual = [k for k in old if k.source != "auto"]
+        kept_auto = [k for k in old if k.source == "auto" and not a <= k.frame < b]
+        new = [k for k in found if all(abs(k.frame - m.frame) > fps for m in manual)]
+        cal = Calibration(fps, sorted(manual + kept_auto + new, key=lambda k: k.frame))
+        if cal.keyframes:
+            path.write_text(json.dumps(cal.to_json(), indent=2))
+        scores = [k.score for k in found if k.score is not None]
+        return {"found": len(found), "tried": tried, "keyframes": len(cal.keyframes),
+                "score": round(float(np.mean(scores)), 3) if scores else None}
+
+    def _start_autocal_job(folder: Path, info: dict, body: dict | None = None) -> dict:
+        body = body or {}
+        job_id = uuid.uuid4().hex[:10]
+        job = {"id": job_id, "kind": "autocalibrate", "state": "queued", "progress": 0.0,
+               "message": "Waiting to find the court", "video_id": info["id"], "title": info.get("filename"),
+               "started": time.time()}
+        _jobs[job_id] = job
+
+        def run():
+            job["state"] = "running"
+
+            def progress(fraction: float, message: str):
+                job["progress"], job["message"] = round(float(fraction), 3), message
+
+            try:
+                result = _autocalibrate(folder, info, progress, float(body.get("every_s") or 4.0),
+                                        float(body.get("start") or 0.0), body.get("end"))
+                job.update(state="done", progress=1.0, result=result,
+                           message=f"Court found in {result['found']} of {result['tried']} sampled frames")
+            except Exception as exc:  # noqa: BLE001
+                traceback.print_exc()
+                job.update(state="error", message=f"{type(exc).__name__}: {exc}")
+
+        _downloads.submit(run)
+        return job
+
+    @app.post("/api/videos/{vid}/autocalibrate")
+    def autocalibrate_video(vid: str, body: dict = Body(default={})):
+        """Find the court automatically in frames sampled every `every_s` seconds (a job)."""
+        folder, info = _video(vid)
+        return _start_autocal_job(folder, info, body)
+
+    @app.post("/api/videos/{vid}/autocalibrate/{n}")
+    def autocalibrate_frame(vid: str, n: int):
+        """Find the court in one frame; returns a keyframe for the calibration page."""
+        from .extract.autocal import auto_keyframe
+        from .extract.calibration import Calibration
+        from .extract.video import read_frame
+
+        folder, info = _video(vid)
+        if not 0 <= n < max(1, info["n_frames"]):
+            raise HTTPException(404, "frame out of range")
+        kf = auto_keyframe(read_frame(folder / info["file"], n), n)
+        if kf is None:
+            raise HTTPException(422, "No court found in this frame: pick a wider shot, or click the landmarks yourself.")
+        return Calibration._kf_json(kf)
 
     def _video(vid: str) -> tuple[Path, dict]:
         folder = videos_root() / _safe(vid)
@@ -409,7 +493,17 @@ def create_app() -> FastAPI:
                 path = f / info.get("file", "")
                 info["size_bytes"] = path.stat().st_size if path.is_file() else 0
                 info["added"] = (f / "info.json").stat().st_mtime
-                info["calibrated"] = (f / "calibration.json").exists()
+                info["calibrated"] = False
+                cal = f / "calibration.json"
+                if cal.exists():
+                    try:
+                        kfs = json.loads(cal.read_text()).get("keyframes", [])
+                    except ValueError:
+                        kfs = []
+                    auto = [k for k in kfs if k.get("source") == "auto"]
+                    scores = [k["score"] for k in auto if k.get("score") is not None]
+                    info.update(calibrated=bool(kfs), keyframes=len(kfs), auto_keyframes=len(auto),
+                                calibration_score=round(float(np.mean(scores)), 2) if scores else None)
                 out.append(info)
         return sorted(out, key=lambda v: -v["added"])
 
@@ -464,8 +558,9 @@ def create_app() -> FastAPI:
         if not ok:
             raise HTTPException(409, why)
         folder, info = _video(vid)
-        if not (folder / "calibration.json").exists():
-            raise HTTPException(400, "calibrate the video first")
+        auto = bool(body.get("auto_calibrate"))
+        if not auto and not (folder / "calibration.json").exists():
+            raise HTTPException(400, "calibrate the video first (or extract with auto_calibrate)")
         job_id = uuid.uuid4().hex[:10]
         job = {"id": job_id, "kind": "extract", "state": "queued", "progress": 0.0, "message": "Queued", "clip_id": None,
                "started": time.time()}
@@ -481,7 +576,8 @@ def create_app() -> FastAPI:
                 job["progress"], job["message"] = round(float(fraction), 3), message
 
             try:
-                cal = Calibration.from_json(json.loads((folder / "calibration.json").read_text()))
+                path = folder / "calibration.json"
+                cal = Calibration.from_json(json.loads(path.read_text())) if path.exists() else None
                 opts = ExtractOptions(
                     start=float(body.get("start") or 0), end=body.get("end"),
                     stride=int(body.get("stride") or 1),
@@ -489,6 +585,7 @@ def create_app() -> FastAPI:
                     away_name=str(body.get("away_name") or "Away"),
                     detector_size=str(body.get("detector") or "nano"),
                     home_attacks=body.get("home_attacks") or None,
+                    auto_calibrate=auto,
                 )
                 clip_id = _new_id(Path(info.get("filename") or vid).stem)
                 extract(folder / info["file"], cal, clips_root() / clip_id, opts, progress)
@@ -638,6 +735,9 @@ def create_app() -> FastAPI:
                         if stream_task and not stream_task.done():
                             anchor["pending"] = True
                         await send_json({"type": "calibrated", **r})
+                    elif kind == "autocalibrate":
+                        session.auto = bool(data.get("on", True))
+                        await send_json({"type": "autocalibrate", "on": session.auto})
                     elif kind == "pause":
                         running.clear()
                     elif kind == "resume":

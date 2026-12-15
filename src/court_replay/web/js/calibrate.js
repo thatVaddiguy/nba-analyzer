@@ -79,9 +79,16 @@ export async function openCalibrate(root, vid) {
   const LM = new Map(landmarks.map((l) => [l.name, l]));
   const floorNames = landmarks.filter((l) => l.z === 0).map((l) => l.name);
   const order = [...floorNames, ...landmarks.filter((l) => l.z !== 0).map((l) => l.name)];
+  // Keyframes keep what the automatic calibration found (its homography and
+  // score) until a point is edited by hand, which makes them manual.
+  function loadKeyframes(cal) {
+    return (cal?.keyframes || []).map((k) => ({ frame: k.frame, points: { ...k.points }, source: k.source || 'manual',
+      score: k.score ?? null, homography: k.homography || null, rims: k.rims || null }));
+  }
+  const toManual = (k) => { if (k && k.source === 'auto') { k.source = 'manual'; k.homography = null; k.score = null; } };
   const S = {
     frame: 0,
-    keyframes: (info.calibration?.keyframes || []).map((k) => ({ frame: k.frame, points: { ...k.points } })),
+    keyframes: loadKeyframes(info.calibration),
     active: order[0],
     zoom: 1, panX: 0, panY: 0, img: null, imgFrame: -1, hover: null, drag: null,
     job: null, report: null,
@@ -98,6 +105,7 @@ export async function openCalibrate(root, vid) {
   const status = el('div', { class: 'cal-status' });
   const landmarkList = el('div', { class: 'lm-list' });
   const jobBox = el('div', { class: 'job' });
+  const autoBox = el('div', { class: 'job auto-job' });
   const form = extractForm();
 
   root.replaceChildren(el('div', { class: 'calibrate' },
@@ -115,7 +123,10 @@ export async function openCalibrate(root, vid) {
           el('button', { class: 'icon-btn', title: '+1 frame (])', onclick: () => go(S.frame + 1) }, '›'),
           el('button', { class: 'icon-btn', title: '+1 s', onclick: () => go(S.frame + Math.round(info.fps)) }, '»'),
           frameLabel,
-          el('button', { class: 'btn', onclick: addKeyframe, title: 'Make this frame a calibration keyframe (A)' }, '+ Keyframe here')),
+          el('button', { class: 'btn', onclick: addKeyframe, title: 'Make this frame a calibration keyframe (A)' }, '+ Keyframe here'),
+          el('button', { class: 'btn', onclick: autoFrame, title: 'Find the court lines in this frame automatically' }, '✨ Find court here'),
+          el('button', { class: 'btn', onclick: autoAll, title: 'Find the court automatically in frames sampled through the video' }, '✨ Whole video')),
+        autoBox,
         kfStrip,
         el('p', { class: 'note' }, 'Pick a landmark on the right (or press Tab), then click it in the picture. Drag points to adjust, right-click to remove. Wheel zooms, Shift-drag pans. Add a keyframe every few seconds when the camera pans; the extractor follows the camera between them.')),
       el('aside', { class: 'side cal-side' },
@@ -126,6 +137,10 @@ export async function openCalibrate(root, vid) {
   const kf = () => S.keyframes.find((k) => k.frame === S.frame);
   function fitFor(k) {
     if (!k) return null;
+    if (k.source === 'auto' && k.homography) {
+      const Hi = k.homography; // court -> image
+      return { n: Object.keys(k.points).length, H: inv3(Hi), Hi, rms: 0, auto: true, score: k.score };
+    }
     const names = Object.keys(k.points).filter((n) => LM.get(n)?.z === 0);
     if (names.length < 4) return { n: names.length };
     const src = names.map((n) => k.points[n]);
@@ -160,7 +175,7 @@ export async function openCalibrate(root, vid) {
     if (kf()) return;
     // Start from the nearest keyframe's points so small pans need only nudges.
     const near = [...S.keyframes].sort((a, b) => Math.abs(a.frame - S.frame) - Math.abs(b.frame - S.frame))[0];
-    S.keyframes.push({ frame: S.frame, points: near ? { ...near.points } : {} });
+    S.keyframes.push({ frame: S.frame, points: near ? { ...near.points } : {}, source: 'manual' });
     S.keyframes.sort((a, b) => a.frame - b.frame);
     if (near) toast('Copied points from the nearest keyframe: drag them onto the lines.', 'info');
     refresh();
@@ -190,8 +205,9 @@ export async function openCalibrate(root, vid) {
     const fit = fitFor(k);
     if (fit && fit.Hi) {
       // Projected court lines over the picture.
-      ictx.strokeStyle = 'rgba(0,255,200,0.85)';
+      ictx.strokeStyle = fit.auto ? 'rgba(120,200,255,0.95)' : 'rgba(0,255,200,0.85)';
       ictx.lineWidth = 1.5;
+      ictx.setLineDash(fit.auto ? [6, 4] : []);
       for (const line of courtLines()) {
         ictx.beginPath();
         const pts = line.closed ? [...line.pts, line.pts[0]] : line.pts;
@@ -209,6 +225,7 @@ export async function openCalibrate(root, vid) {
         }
         ictx.stroke();
       }
+      ictx.setLineDash([]);
     }
     if (k) {
       for (const [name, uv] of Object.entries(k.points)) {
@@ -260,7 +277,7 @@ export async function openCalibrate(root, vid) {
     e.preventDefault();
     const k = kf(); if (!k) return;
     const hit = nearestPoint(e);
-    if (hit) { delete k.points[hit]; refresh(); }
+    if (hit) { toManual(k); delete k.points[hit]; refresh(); }
   });
   function nearestPoint(e) {
     const k = kf(); if (!k) return null;
@@ -282,6 +299,7 @@ export async function openCalibrate(root, vid) {
     if (!k) { addKeyframe(); k = kf(); }
     const uv = toImage(x, y);
     if (uv[0] < 0 || uv[1] < 0 || uv[0] > info.width || uv[1] > info.height) return;
+    toManual(k);
     k.points[S.active] = uv;
     S.drag = { point: S.active };
     // Advance to the next landmark not yet placed on this keyframe.
@@ -294,7 +312,7 @@ export async function openCalibrate(root, vid) {
     const r = image.getBoundingClientRect();
     const x = e.clientX - r.left; const y = e.clientY - r.top;
     if (S.drag?.pan) { S.panX += x - S.drag.x; S.panY += y - S.drag.y; S.drag.x = x; S.drag.y = y; draw(); return; }
-    if (S.drag?.point) { kf().points[S.drag.point] = toImage(x, y); draw(); }
+    if (S.drag?.point) { toManual(kf()); kf().points[S.drag.point] = toImage(x, y); draw(); }
     drawLoupe(x, y);
   });
   image.addEventListener('pointerup', () => {
@@ -329,7 +347,7 @@ export async function openCalibrate(root, vid) {
     } else if (e.key === '[') go(S.frame - 1);
     else if (e.key === ']') go(S.frame + 1);
     else if (e.key.toLowerCase() === 'a') addKeyframe();
-    else if (e.key === 'Backspace' || e.key === 'Delete') { const k = kf(); if (k && k.points[S.active]) { delete k.points[S.active]; refresh(); } }
+    else if (e.key === 'Backspace' || e.key === 'Delete') { const k = kf(); if (k && k.points[S.active]) { toManual(k); delete k.points[S.active]; refresh(); } }
   }
   document.addEventListener('keydown', onKey);
 
@@ -390,6 +408,7 @@ export async function openCalibrate(root, vid) {
     const lm = LM.get(S.active);
     let msg;
     if (!k) msg = el('div', { class: 'muted' }, 'This frame is not a keyframe yet.');
+    else if (fit?.auto) msg = el('div', { class: fit.score >= 0.6 ? 'ok' : 'warn' }, `Found automatically (score ${fit.score?.toFixed(2) ?? '–'}). Check the dashed lines sit on the court; moving a point makes it a manual keyframe.`);
     else if (!fit || fit.n < 4) msg = el('div', { class: 'warn' }, `${fit ? fit.n : 0} floor landmarks placed — need at least 4 (spread out, not in a line).`);
     else if (!fit.H) msg = el('div', { class: 'warn' }, 'Points are degenerate. Spread them across the court.');
     else msg = el('div', { class: fit.rms < 1.5 ? 'ok' : 'warn' }, `Fit: ${fit.n} points, RMS residual ${fit.rms.toFixed(2)} ft${fit.n < 5 ? ' (add a 5th for an error estimate)' : ''}. Check the green lines sit on the court.`);
@@ -404,7 +423,7 @@ export async function openCalibrate(root, vid) {
         const f = fitFor(kk);
         const ok = f && f.H;
         return el('span', { class: `kf ${kk.frame === S.frame ? 'on' : ''} ${ok ? 'ok' : 'bad'}` },
-          el('button', { onclick: () => go(kk.frame), title: ok ? `RMS ${f.rms.toFixed(2)} ft` : 'Needs 4+ floor points' }, `${fmtTime(kk.frame / info.fps)} ${ok ? '✓' : '…'}`),
+          el('button', { onclick: () => go(kk.frame), title: f?.auto ? `Found automatically, score ${kk.score}` : ok ? `RMS ${f.rms.toFixed(2)} ft` : 'Needs 4+ floor points' }, `${fmtTime(kk.frame / info.fps)} ${f?.auto ? '✨' : ok ? '✓' : '…'}`),
           el('button', { class: 'x', title: 'Remove keyframe', onclick: () => { S.keyframes = S.keyframes.filter((x) => x !== kk); refresh(); } }, '✕'));
       }),
       S.keyframes.length ? null : el('span', { class: 'muted' }, 'none yet'));
@@ -421,6 +440,7 @@ export async function openCalibrate(root, vid) {
       away: el('input', { value: 'Away' }),
       detector: el('select', {}, ['nano', 'small', 'medium', 'base'].map((v) => el('option', { value: v }, v))),
       attacks: el('select', {}, [['', 'unknown'], ['right', 'right'], ['left', 'left']].map(([v, l]) => el('option', { value: v }, l))),
+      auto: el('input', { type: 'checkbox', checked: true }),
     };
     const save = el('button', { class: 'btn', onclick: () => saveCalibration() }, 'Save calibration');
     const run = el('button', { class: 'btn primary', disabled: !caps.extract, title: caps.extract ? '' : caps.extract_detail, onclick: () => startExtract(f) }, '▶ Save & extract');
@@ -429,13 +449,16 @@ export async function openCalibrate(root, vid) {
         el('label', {}, 'Home name', f.home), el('label', {}, 'Away name', f.away),
         el('label', {}, 'Sampling', f.stride), el('label', {}, 'Detector', f.detector),
         el('label', {}, 'Home attacks', f.attacks)),
+      el('label', { class: 'check', title: 'Re-find the court after camera cuts and every few seconds; your keyframes still win' }, f.auto, ' Find the court automatically through the clip'),
       caps.extract ? null : el('div', { class: 'warn' }, caps.extract_detail),
       el('div', { class: 'btn-row' }, save, run));
   }
 
   async function saveCalibration() {
     try {
-      const body = { keyframes: S.keyframes.map((k) => ({ frame: k.frame, points: k.points })) };
+      const body = { keyframes: S.keyframes.map((k) => (k.source === 'auto'
+        ? { frame: k.frame, points: k.points, source: 'auto', score: k.score, homography: k.homography, rims: k.rims || undefined }
+        : { frame: k.frame, points: k.points })) };
       const r = await api(`/api/videos/${vid}/calibration`, { method: 'PUT', json: body });
       S.report = r.report;
       const bad = r.report.filter((x) => !x.ok);
@@ -446,14 +469,55 @@ export async function openCalibrate(root, vid) {
   }
 
   async function startExtract(f) {
-    if (!(await saveCalibration())) return;
+    const auto = f.auto.checked;
+    if (S.keyframes.length ? !(await saveCalibration()) && !auto : !auto) {
+      if (!S.keyframes.length) toast('Calibrate a frame first, or tick “Find the court automatically”', 'error');
+      return;
+    }
     try {
       const job = await api(`/api/videos/${vid}/extract`, { method: 'POST', json: {
         start: +f.start.value, end: f.end.value === '' ? null : +f.end.value, stride: +f.stride.value,
         home_name: f.home.value, away_name: f.away.value, detector: f.detector.value, home_attacks: f.attacks.value || null,
+        auto_calibrate: auto,
       } });
       poll(job.id);
     } catch (err) { toast(err.message, 'error'); }
+  }
+
+  async function autoFrame() {
+    autoBox.replaceChildren(el('div', { class: 'muted' }, 'Looking for the court lines…'));
+    try {
+      const k = await api(`/api/videos/${vid}/autocalibrate/${S.frame}`, { method: 'POST' });
+      S.keyframes = S.keyframes.filter((x) => x.frame !== k.frame);
+      S.keyframes.push({ ...loadKeyframes({ keyframes: [k] })[0] });
+      S.keyframes.sort((a, b) => a.frame - b.frame);
+      autoBox.replaceChildren();
+      toast(`Court found (score ${k.score.toFixed(2)}). Check the dashed lines, then save.`, 'ok');
+      refresh();
+    } catch (err) { autoBox.replaceChildren(); toast(err.message, 'error', 7000); }
+  }
+  async function autoAll() {
+    if (S.keyframes.some((k) => k.source !== 'auto') && !(await saveCalibration())) return;
+    try {
+      const job = await api(`/api/videos/${vid}/autocalibrate`, { method: 'POST', json: { every_s: 4 } });
+      watchAuto(job.id);
+    } catch (err) { toast(err.message, 'error'); }
+  }
+  async function watchAuto(id) {
+    if (!alive) return;
+    let job;
+    try { job = await api(`/api/jobs/${id}`); } catch { return; }
+    autoBox.replaceChildren(
+      el('div', { class: 'progress' }, el('div', { class: 'bar', style: { width: `${Math.round(job.progress * 100)}%` } })),
+      el('div', { class: job.state === 'error' ? 'warn' : 'muted' }, job.message));
+    if (job.state === 'queued' || job.state === 'running') { setTimeout(() => watchAuto(id), 700); return; }
+    if (job.state === 'done') {
+      const fresh = await api(`/api/videos/${vid}`).catch(() => null);
+      if (fresh) { S.keyframes = loadKeyframes(fresh.calibration); if (!kf() && S.keyframes.length) go(S.keyframes[0].frame); }
+      toast(job.message, job.result?.found ? 'ok' : 'error', 6000);
+      setTimeout(() => autoBox.replaceChildren(), 4000);
+      refresh();
+    }
   }
 
   async function poll(id) {
@@ -472,5 +536,10 @@ export async function openCalibrate(root, vid) {
   ro.observe(diagram);
   loadFrame();
   refresh();
+  // A calibration job may already be running (it starts after every upload).
+  api('/api/jobs?kind=autocalibrate&active=true').then((jobs) => {
+    const mine = jobs.find((j) => j.video_id === vid && (j.state === 'queued' || j.state === 'running'));
+    if (mine) watchAuto(mine.id);
+  }).catch(() => {});
   return () => { alive = false; ro.disconnect(); document.removeEventListener('keydown', onKey); };
 }

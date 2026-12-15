@@ -19,8 +19,21 @@ class Keyframe:
     H: np.ndarray | None = field(default=None, repr=False)  # image -> court
     error: float = float("nan")
     problem: str | None = None
+    source: str = "manual"  # "manual" (clicked) or "auto" (found by autocal)
+    score: float | None = None  # auto: agreement of the court lines with the picture, 0..1
+    homography: np.ndarray | None = field(default=None, repr=False)  # auto: court -> image
+    rim_points: dict = field(default_factory=dict)  # auto: estimated rim pixels
 
     def fit(self) -> None:
+        if self.homography is not None:
+            try:
+                H = np.linalg.inv(np.asarray(self.homography, float))
+            except np.linalg.LinAlgError:
+                self.problem = "singular homography"
+                return
+            self.H = H / H[2, 2]
+            self.error = 0.0
+            return
         floor = [(k, v) for k, v in self.points.items() if k in FLOOR]
         if len(floor) < 4:
             self.problem = f"{len(floor)} floor landmarks; need at least 4"
@@ -40,7 +53,8 @@ class Keyframe:
         self.H = H
 
     def rims(self) -> dict[str, tuple[float, float]]:
-        return {k: v for k, v in self.points.items() if k in RIMS}
+        out = {k: v for k, v in self.points.items() if k in RIMS}
+        return out or dict(self.rim_points)
 
 
 @dataclass
@@ -60,7 +74,15 @@ class Calibration:
                 if not (np.isfinite(u) and np.isfinite(v)):
                     raise ValueError("pixel coordinates must be finite")
                 pts[name] = (u, v)
-            kfs.append(Keyframe(int(kf["frame"]), pts))
+            k = Keyframe(int(kf["frame"]), pts, source=str(kf.get("source") or "manual"),
+                         score=None if kf.get("score") is None else float(kf["score"]))
+            if k.source == "auto" and kf.get("homography") is not None:
+                Hm = np.asarray(kf["homography"], float)
+                if Hm.shape != (3, 3) or not np.isfinite(Hm).all():
+                    raise ValueError("homography must be a finite 3x3 matrix")
+                k.homography = Hm
+                k.rim_points = {n: (float(u), float(v)) for n, (u, v) in (kf.get("rims") or {}).items() if n in RIMS}
+            kfs.append(k)
         if not kfs:
             raise ValueError("calibration needs at least one keyframe")
         frames = [k.frame for k in kfs]
@@ -75,8 +97,26 @@ class Calibration:
         return {
             "format_version": 1,
             "fps": self.fps,
-            "keyframes": [{"frame": k.frame, "points": {n: list(v) for n, v in k.points.items()}} for k in self.keyframes],
+            "keyframes": [self._kf_json(k) for k in self.keyframes],
         }
+
+    @staticmethod
+    def _kf_json(k: Keyframe) -> dict:
+        out = {"frame": k.frame, "points": {n: list(v) for n, v in k.points.items()}, "source": k.source}
+        if k.source == "auto":
+            out["score"] = None if k.score is None else round(float(k.score), 3)
+            if k.homography is not None:
+                out["homography"] = np.asarray(k.homography, float).round(8).tolist()
+            if k.rim_points:
+                out["rims"] = {n: [round(u, 1), round(v, 1)] for n, (u, v) in k.rim_points.items()}
+        return out
+
+    def merged_with(self, auto: list[Keyframe], min_gap: int = 1) -> "Calibration":
+        """Add automatic keyframes; manual keyframes win when they are within `min_gap` frames."""
+        manual = [k for k in self.keyframes if k.source != "auto"]
+        keep = [k for k in auto if all(abs(k.frame - m.frame) > min_gap for m in manual)]
+        kfs = sorted(manual + keep, key=lambda k: k.frame)
+        return Calibration(self.fps, kfs)
 
     def usable(self) -> list[Keyframe]:
         return [k for k in self.keyframes if k.H is not None]
@@ -89,6 +129,8 @@ class Calibration:
                 "error_ft": None if not np.isfinite(k.error) else round(k.error, 2),
                 "problem": k.problem,
                 "n_points": len(k.points),
+                "source": k.source,
+                "score": k.score,
             }
             for k in self.keyframes
         ]
