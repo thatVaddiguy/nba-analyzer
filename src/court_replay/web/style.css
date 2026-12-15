@@ -36,6 +36,8 @@ input.narrow { width: 64px; }
 .btn-row { display: flex; gap: 8px; flex-wrap: wrap; margin: 10px 0; }
 .form { display: flex; flex-direction: column; gap: 10px; }
 .form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: var(--muted); }
+.form label.check { flex-direction: row; align-items: center; gap: 6px; margin: 4px 0; }
+.calib-line { font-size: 12.5px; margin: 2px 0 8px; }
 .form.compact .grid2 { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
 .form-row { display: flex; gap: 6px; align-items: center; margin: 6px 0; }
 .form-row input:not(.narrow):not([type=color]) { flex: 1; min-width: 0; }

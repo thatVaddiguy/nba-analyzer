@@ -60,6 +60,13 @@ class LiveSession:
         self.last_t = None
         self.proc_ms = deque(maxlen=30)
         self.lock = threading.Lock()
+        # Automatic calibration: find the court by itself, and again after a cut.
+        self.auto = False
+        self.calib_source: str | None = None
+        self.calib_score: float | None = None
+        self._auto_tried = -1e9  # t of the last failed attempt
+        self._auto_checked = -1e9  # t of the last successful fit
+        self.stale = False  # auto mode: the camera cut away and the court isn't found yet
 
     # ------------------------------------------------------------ control
     @property
@@ -84,7 +91,47 @@ class LiveSession:
         self.size = (width, height)
         self.motion = MotionEstimator()
         self.tracker.reset()
+        self.calib_source, self.calib_score = "manual", None
+        self.stale = False
         return {"ok": True, "error_ft": None if not np.isfinite(kf.error) else round(kf.error, 2)}
+
+    RETRY_S = 1.0  # while uncalibrated or lost: try again this often
+    RECHECK_S = 5.0  # automatic calibrations are re-fitted this often (drift)
+
+    def _auto_step(self, image, boxes, t: float, lost: bool) -> dict | None:
+        from .extract.autocal import auto_calibrate, rim_pixels
+
+        uncalibrated = self.H is None
+        if self.calib_source == "manual" and not lost:
+            return None  # the user's clicks win until the camera cuts away
+        due = (uncalibrated or lost) and t - self._auto_tried >= self.RETRY_S
+        due |= self.calib_source == "auto" and t - self._auto_checked >= self.RECHECK_S
+        if not due:
+            return None
+        self._auto_tried = t
+        prior = None
+        if self.H is not None:
+            try:
+                prior = np.linalg.inv(self.H)
+            except np.linalg.LinAlgError:
+                prior = None
+        fit = auto_calibrate(image, boxes, prior=prior)
+        if fit is None:
+            return None
+        h, w = image.shape[:2]
+        H = np.linalg.inv(fit.H)
+        self.H = H / H[2, 2]
+        self.rims = rim_pixels(fit.H, (w, h))
+        self.size = (w, h)
+        self.motion = MotionEstimator()
+        self.motion.step(image, boxes)
+        if uncalibrated or lost:
+            self.tracker.reset()
+        self.calib_source, self.calib_score = "auto", round(fit.score, 3)
+        self._auto_checked = t
+        self._auto_tried = -1e9  # the retry throttle is for failures only
+        return {"source": "auto", "score": self.calib_score, "error_px": round(fit.error_px, 2),
+                "after": "start" if uncalibrated else "cut" if lost else "check"}
 
     def reset_stats(self) -> None:
         self.passes = {"home": 0, "away": 0}
@@ -129,10 +176,21 @@ class LiveSession:
                 self.H = self.H @ np.linalg.inv(M)
                 self.H /= self.H[2, 2]
                 self.rims = {k: tuple(homography.apply(M, [v])[0]) for k, v in self.rims.items()}
+        if self.auto:
+            if out.get("lost"):
+                self.stale = True
+            rec = self._auto_step(image, boxes, t, lost=self.stale)
+            if rec:
+                self.stale = False
+                out["recalibrated"] = rec
+                out.pop("lost", None)
+            out["calibrated"] = self.H is not None and not self.stale
+        if self.H is not None:
+            out["calib"] = {"source": self.calib_source, "score": self.calib_score}
             out["H"] = np.round(self.H, 8).tolist()
             out["rims"] = {k: [round(v[0], 1), round(v[1], 1)] for k, v in self.rims.items()}
         players = []
-        if self.H is not None and len(boxes):
+        if self.H is not None and not self.stale and len(boxes):
             feet = homography.apply(self.H, np.c_[(boxes[:, 0] + boxes[:, 2]) / 2, boxes[:, 3]])
             keep = (np.abs(feet[:, 0]) <= HALF_L + COURT_MARGIN_FT) & (np.abs(feet[:, 1]) <= HALF_W + COURT_MARGIN_FT)
             boxes, feet = boxes[keep], feet[keep]

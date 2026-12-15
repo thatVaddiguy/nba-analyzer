@@ -35,6 +35,14 @@ export async function waitForJob(id, onTick = () => {}) {
  * The Videos side panel. `caps` is /api/capabilities. Returns
  * { node, refresh, destroy }.
  */
+function calibLabel(v) {
+  if (!v.calibrated) return 'not calibrated';
+  if (v.auto_keyframes && v.auto_keyframes === v.keyframes) return `court found${v.calibration_score != null ? ` (${v.calibration_score.toFixed(2)})` : ''}`;
+  return 'calibrated';
+}
+
+const panelJobs = async () => (await api('/api/jobs?active=true')).filter((j) => j.kind === 'youtube' || j.kind === 'autocalibrate');
+
 export function videoPanel(caps) {
   const list = el('div', { class: 'vp-list' });
   const jobsBox = el('div', { class: 'vp-jobs' });
@@ -68,7 +76,7 @@ export function videoPanel(caps) {
   function renderJobs(jobs) {
     jobsBox.replaceChildren(...jobs.map((j) => el('div', { class: `vp-job ${j.state}` },
       el('div', { class: 'vp-job-top' },
-        el('b', {}, j.title || j.url || 'YouTube video'),
+        el('b', {}, (j.kind === 'autocalibrate' ? '⌖ ' : '') + (j.title || j.url || 'YouTube video')),
         j.state === 'error' ? el('button', { class: 'icon-btn', title: 'Dismiss', onclick: () => { seen.add(`x${j.id}`); poll(); } }, '✕') : null),
       j.state === 'error' ? el('small', { class: 'err' }, j.message) :
         el('div', {}, el('div', { class: 'progress' }, el('div', { class: 'bar', style: { width: `${Math.round((j.progress || 0) * 100)}%` } })), el('small', {}, j.message)))));
@@ -88,7 +96,7 @@ export function videoPanel(caps) {
         el('span', { class: 'vp-dur' }, fmtTime(v.duration))),
       el('div', { class: 'vp-info' },
         el('div', { class: 'vp-title', title: v.filename || v.id }, v.filename || v.id),
-        el('small', {}, [v.source === 'youtube' ? 'YouTube' : 'Upload', `${v.height}p`, fmtBytes(v.size_bytes), v.calibrated ? 'calibrated' : null].filter(Boolean).join(' · ')),
+        el('small', {}, [v.source === 'youtube' ? 'YouTube' : 'Upload', `${v.height}p`, fmtBytes(v.size_bytes), calibLabel(v)].filter(Boolean).join(' · ')),
         el('div', { class: 'vp-actions' },
           el('a', { class: 'btn small', href: `#/live/video/${encodeURIComponent(v.id)}`, title: 'Play it in real time with the tracking overlay and live stats' }, '● Overlay'),
           el('a', { class: 'btn small', href: `#/calibrate/${encodeURIComponent(v.id)}`, title: 'Calibrate, then extract a full replay with box score and shot chart' }, '⌖ Full replay'),
@@ -124,10 +132,13 @@ export function videoPanel(caps) {
     clearTimeout(timer);
     if (!alive) return;
     let jobs = [];
-    try { jobs = await api('/api/jobs?kind=youtube&active=true'); } catch { /* server restarting */ }
+    try { jobs = await panelJobs(); } catch { /* server restarting */ }
     let finished = false;
     for (const j of jobs) {
-      if (j.state === 'done' && !seen.has(j.id)) { seen.add(j.id); finished = true; toast(`Downloaded: ${j.title || 'video'}`, 'ok'); }
+      if (j.state === 'done' && !seen.has(j.id)) {
+        seen.add(j.id); finished = true;
+        toast(j.kind === 'youtube' ? `${j.message}: ${j.title || 'video'}` : `${j.title || 'Video'}: ${j.message}`, 'ok', 6000);
+      }
     }
     renderJobs(jobs.filter((j) => j.state !== 'done' && !seen.has(`x${j.id}`)));
     if (finished) refresh();
@@ -135,7 +146,7 @@ export function videoPanel(caps) {
   }
 
   // Jobs that finished before the page opened shouldn't toast again.
-  api('/api/jobs?kind=youtube&active=true').then((jobs) => { jobs.filter((j) => j.state === 'done').forEach((j) => seen.add(j.id)); poll(); }).catch(() => {});
+  panelJobs().then((jobs) => { jobs.filter((j) => j.state === 'done').forEach((j) => seen.add(j.id)); poll(); }).catch(() => {});
   refresh();
   return { node, refresh, destroy: () => { alive = false; clearTimeout(timer); } };
 }
