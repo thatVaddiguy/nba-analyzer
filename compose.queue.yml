@@ -1,0 +1,44 @@
+# Durable job queue with separate CPU workers.
+#
+#   docker compose -f docker-compose.yml -f compose.queue.yml up --build --scale worker=3
+#
+# Jobs (extraction, YouTube downloads, court calibration) go to Valkey and run
+# in the worker containers; the web server stays responsive and job progress
+# survives a web-server restart. Workers share ./data with the web server.
+services:
+  valkey:
+    image: valkey/valkey:8-alpine
+    command: ["valkey-server", "--save", "60", "1", "--appendonly", "yes"]
+    volumes:
+      - valkey:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+    restart: unless-stopped
+
+  court-replay:
+    environment:
+      COURT_REPLAY_REDIS: redis://valkey:6379/0
+    depends_on:
+      valkey:
+        condition: service_healthy
+
+  worker:
+    image: court-replay:${COURT_REPLAY_TARGET:-full}
+    command: ["court-replay", "worker", "--queues", "gpu,default"]
+    environment:
+      COURT_REPLAY_REDIS: redis://valkey:6379/0
+    volumes:
+      - ./data:/data
+    depends_on:
+      valkey:
+        condition: service_healthy
+      court-replay:
+        condition: service_started
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+
+volumes:
+  valkey:

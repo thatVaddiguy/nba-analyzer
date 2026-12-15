@@ -1,3 +1,10 @@
+# One container: web server, jobs and the detector in one process.
+#
+#   docker compose up --build
+#
+# To scale out, add one of the override files (see docs/deploy.md):
+#   docker compose -f docker-compose.yml -f compose.queue.yml up --build   # + Valkey and CPU workers
+#   docker compose -f docker-compose.yml -f compose.gpu.yml up --build     # + GPU inference service and workers
 services:
   court-replay:
     build:
@@ -10,8 +17,10 @@ services:
       - "${COURT_REPLAY_PORT:-8000}:8000"
     volumes:
       - ./data:/data
-    # If YouTube asks the server to prove it isn't a bot, export your browser's
-    # YouTube cookies to ./data/cookies.txt and uncomment:
-    # environment:
-    #   COURT_REPLAY_YTDLP_COOKIES: /data/cookies.txt
+    environment:
+      # Extraction jobs that run at once in this container (raise it on a big GPU).
+      COURT_REPLAY_GPU_WORKERS: ${COURT_REPLAY_GPU_WORKERS:-1}
+      # If YouTube asks the server to prove it isn't a bot, export your
+      # browser's YouTube cookies to ./data/cookies.txt and set:
+      # COURT_REPLAY_YTDLP_COOKIES: /data/cookies.txt
     restart: unless-stopped

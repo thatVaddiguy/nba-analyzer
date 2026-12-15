@@ -4,13 +4,13 @@ from __future__ import annotations
 
 import asyncio
 import json
+import os
 import re
 import shutil
 import threading
 import time
 import traceback
 import uuid
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
@@ -21,6 +21,7 @@ from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
 from . import __version__, youtube
+from .jobs import get_queue
 from .importers import import_csv, import_sportvu
 from .stats import analyse
 from .synthetic import synthetic_clip
@@ -30,11 +31,11 @@ WEB = Path(__file__).parent / "web"
 _ID = re.compile(r"^[A-Za-z0-9_.-]{1,80}$")
 _cache: dict[str, tuple[float, dict, bytes]] = {}
 _cache_lock = threading.Lock()
-_jobs: dict[str, dict] = {}
-_executor = ThreadPoolExecutor(max_workers=1)
-_downloads = ThreadPoolExecutor(max_workers=2)
-# Tests (or custom deployments) can swap in another detector factory for live mode.
+# Tests (or custom deployments) can swap in another detector factory for live
+# mode (one detector per session). Otherwise sessions share one batching
+# detector per model size (see inference/service.py).
 LIVE_DETECTOR_FACTORY = None
+_live_sessions: dict[str, dict] = {}
 
 
 def clips_root() -> Path:
@@ -154,6 +155,8 @@ def extract_available() -> tuple[bool, str]:
         import cv2  # noqa: F401
     except ImportError:
         return False, "OpenCV is not installed in this image."
+    if os.environ.get("COURT_REPLAY_INFERENCE"):
+        return True, ""  # the inference service runs the detector
     try:
         import rfdetr  # noqa: F401
         import torch  # noqa: F401
@@ -164,6 +167,7 @@ def extract_available() -> tuple[bool, str]:
 
 def create_app() -> FastAPI:
     app = FastAPI(title="court-replay", version=__version__)
+    _cache_info: dict = {}
     app.add_middleware(GZipMiddleware, minimum_size=2048)
 
     # ---------------------------------------------------------------- clips
@@ -182,7 +186,17 @@ def create_app() -> FastAPI:
         live = ok or LIVE_DETECTOR_FACTORY is not None
         yt_ok, yt_why = youtube.available()
         return {"extract": ok, "extract_detail": why, "live": live, "video": video, "autocal": True,
-                "youtube": yt_ok, "youtube_detail": yt_why, "version": __version__}
+                "youtube": yt_ok, "youtube_detail": yt_why, "version": __version__, "compute": _compute()}
+
+    def _compute() -> dict:
+        """Where heavy work runs: queue backend, inference service, device (cached: torch import is slow)."""
+        if "compute" not in _cache_info:
+            from .inference.service import device_info
+
+            remote = os.environ.get("COURT_REPLAY_INFERENCE")
+            dev = {} if remote or not extract_available()[0] else device_info(os.environ.get("COURT_REPLAY_DEVICE") or "auto")
+            _cache_info["compute"] = {"queue": get_queue().backend, "inference": "remote" if remote else "local", **dev}
+        return _cache_info["compute"]
 
     @app.get("/api/clips")
     def list_clips():
@@ -352,7 +366,7 @@ def create_app() -> FastAPI:
         info.update({"id": vid, "filename": file.filename, "file": target.name})
         (folder / "info.json").write_text(json.dumps(info))
         # Calibrate in the background so the video is ready to analyse.
-        info["autocal_job"] = _start_autocal_job(folder, info)["id"]
+        info["autocal_job"] = _start_autocal_job(info)["id"]
         return info
 
     @app.post("/api/videos/youtube")
@@ -364,104 +378,20 @@ def create_app() -> FastAPI:
         ok, why = youtube.available()
         if not ok:
             raise HTTPException(409, why)
-        job_id = uuid.uuid4().hex[:10]
-        job = {"id": job_id, "kind": "youtube", "state": "queued", "progress": 0.0,
-               "message": "Looking up the video", "video_id": None, "url": url, "title": None,
-               "started": time.time()}
-        _jobs[job_id] = job
+        return get_queue().enqueue("youtube", {"url": url}, message="Looking up the video", url=url,
+                                   video_id=None, title=None)
 
-        def run():
-            from .extract.video import probe
-
-            job["state"] = "running"
-            vid = _new_id("youtube")
-            folder = videos_root() / vid
-
-            def progress(fraction: float, message: str):
-                job["progress"], job["message"] = round(float(fraction), 3), message
-
-            try:
-                got = youtube.download(url, folder, lambda f, m: progress(0.75 * f, m))
-                info = probe(got["path"])
-                info.update({"id": vid, "filename": got["title"], "file": got["path"].name,
-                             "source_url": got["webpage_url"], "source": "youtube"})
-                (folder / "info.json").write_text(json.dumps(info))
-                job["title"] = got["title"]
-                # Calibration step: find the court so the video is ready to analyse.
-                try:
-                    result = _autocalibrate(folder, info, lambda f, m: progress(0.75 + 0.25 * f, m))
-                except Exception:  # noqa: BLE001 - the download itself succeeded
-                    traceback.print_exc()
-                    result = None
-                job.update(state="done", progress=1.0, video_id=vid, title=got["title"], calibration=result,
-                           message="Downloaded and calibrated" if result and result["found"] else
-                           "Downloaded (no court found automatically: calibrate by hand)")
-            except Exception as exc:  # noqa: BLE001
-                shutil.rmtree(folder, ignore_errors=True)
-                if not isinstance(exc, youtube.YouTubeError):
-                    traceback.print_exc()
-                job.update(state="error", message=str(exc) or type(exc).__name__)
-
-        _downloads.submit(run)
-        return job
-
-    def _autocalibrate(folder: Path, info: dict, progress, every_s: float = 4.0, start: float = 0.0,
-                       end: float | None = None) -> dict:
-        """Find the court in sampled frames and merge the keyframes into calibration.json.
-
-        Clicked (manual) keyframes are kept and win over automatic ones within a second.
-        """
-        from .extract.autocal import calibrate_video
-        from .extract.calibration import Calibration
-
-        fps = float(info["fps"])
-        found, tried = calibrate_video(folder / info["file"], int(info["n_frames"]), fps, every_s, start, end,
-                                       progress=progress)
-        path = folder / "calibration.json"
-        old = Calibration.from_json(json.loads(path.read_text())).keyframes if path.exists() else []
-        a = int(round(start * fps))
-        b = int(info["n_frames"]) if end in (None, "") else int(round(float(end) * fps))
-        manual = [k for k in old if k.source != "auto"]
-        kept_auto = [k for k in old if k.source == "auto" and not a <= k.frame < b]
-        new = [k for k in found if all(abs(k.frame - m.frame) > fps for m in manual)]
-        cal = Calibration(fps, sorted(manual + kept_auto + new, key=lambda k: k.frame))
-        if cal.keyframes:
-            path.write_text(json.dumps(cal.to_json(), indent=2))
-        scores = [k.score for k in found if k.score is not None]
-        return {"found": len(found), "tried": tried, "keyframes": len(cal.keyframes),
-                "score": round(float(np.mean(scores)), 3) if scores else None}
-
-    def _start_autocal_job(folder: Path, info: dict, body: dict | None = None) -> dict:
+    def _start_autocal_job(info: dict, body: dict | None = None) -> dict:
         body = body or {}
-        job_id = uuid.uuid4().hex[:10]
-        job = {"id": job_id, "kind": "autocalibrate", "state": "queued", "progress": 0.0,
-               "message": "Waiting to find the court", "video_id": info["id"], "title": info.get("filename"),
-               "started": time.time()}
-        _jobs[job_id] = job
-
-        def run():
-            job["state"] = "running"
-
-            def progress(fraction: float, message: str):
-                job["progress"], job["message"] = round(float(fraction), 3), message
-
-            try:
-                result = _autocalibrate(folder, info, progress, float(body.get("every_s") or 4.0),
-                                        float(body.get("start") or 0.0), body.get("end"))
-                job.update(state="done", progress=1.0, result=result,
-                           message=f"Court found in {result['found']} of {result['tried']} sampled frames")
-            except Exception as exc:  # noqa: BLE001
-                traceback.print_exc()
-                job.update(state="error", message=f"{type(exc).__name__}: {exc}")
-
-        _downloads.submit(run)
-        return job
+        payload = {"video_id": info["id"], **{k: body[k] for k in ("every_s", "start", "end") if k in body}}
+        return get_queue().enqueue("autocalibrate", payload, message="Waiting to find the court",
+                                   video_id=info["id"], title=info.get("filename"))
 
     @app.post("/api/videos/{vid}/autocalibrate")
     def autocalibrate_video(vid: str, body: dict = Body(default={})):
         """Find the court automatically in frames sampled every `every_s` seconds (a job)."""
-        folder, info = _video(vid)
-        return _start_autocal_job(folder, info, body)
+        _, info = _video(vid)
+        return _start_autocal_job(info, body)
 
     @app.post("/api/videos/{vid}/autocalibrate/{n}")
     def autocalibrate_frame(vid: str, n: int):
@@ -561,54 +491,39 @@ def create_app() -> FastAPI:
         auto = bool(body.get("auto_calibrate"))
         if not auto and not (folder / "calibration.json").exists():
             raise HTTPException(400, "calibrate the video first (or extract with auto_calibrate)")
-        job_id = uuid.uuid4().hex[:10]
-        job = {"id": job_id, "kind": "extract", "state": "queued", "progress": 0.0, "message": "Queued", "clip_id": None,
-               "started": time.time()}
-        _jobs[job_id] = job
-
-        def run():
-            from .extract.calibration import Calibration
-            from .extract.pipeline import ExtractOptions, extract
-
-            job["state"] = "running"
-
-            def progress(fraction: float, message: str):
-                job["progress"], job["message"] = round(float(fraction), 3), message
-
-            try:
-                path = folder / "calibration.json"
-                cal = Calibration.from_json(json.loads(path.read_text())) if path.exists() else None
-                opts = ExtractOptions(
-                    start=float(body.get("start") or 0), end=body.get("end"),
-                    stride=int(body.get("stride") or 1),
-                    home_name=str(body.get("home_name") or "Home"),
-                    away_name=str(body.get("away_name") or "Away"),
-                    detector_size=str(body.get("detector") or "nano"),
-                    home_attacks=body.get("home_attacks") or None,
-                    auto_calibrate=auto,
-                )
-                clip_id = _new_id(Path(info.get("filename") or vid).stem)
-                extract(folder / info["file"], cal, clips_root() / clip_id, opts, progress)
-                job.update(state="done", progress=1.0, message="Done", clip_id=clip_id)
-            except Exception as exc:  # noqa: BLE001
-                traceback.print_exc()
-                job.update(state="error", message=f"{type(exc).__name__}: {exc}")
-
-        _executor.submit(run)
-        return job
+        return get_queue().enqueue("extract", {"video_id": info["id"], "options": body}, clip_id=None,
+                                   video_id=info["id"], title=info.get("filename"))
 
     @app.get("/api/jobs")
-    def list_jobs(kind: str | None = None, active: bool = False):
-        jobs = [j for j in _jobs.values() if (kind is None or j.get("kind") == kind)
-                and (not active or j["state"] in ("queued", "running") or time.time() - j["started"] < 30)]
-        return sorted(jobs, key=lambda j: -j["started"])
+    def list_jobs(kind: str | None = None, active: bool = False, state: str | None = None):
+        """Jobs, newest first. `active` keeps running/queued ones and those that ended in the last 30 s."""
+        jobs = get_queue().list(kind, active)
+        return [j for j in jobs if state is None or j["state"] == state]
 
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str):
-        job = _jobs.get(job_id)
+        job = get_queue().get(job_id)
         if job is None:
             raise HTTPException(404, "no such job")
         return job
+
+    @app.delete("/api/jobs/{job_id}")
+    def cancel_job(job_id: str):
+        """Cancel a queued job, or ask a running one to stop at its next progress report."""
+        job = get_queue().cancel(job_id)
+        if job is None:
+            raise HTTPException(404, "no such job")
+        return job
+
+    @app.get("/api/metrics")
+    def metrics():
+        """Prometheus text: job queue, shared detector batching, live sessions."""
+        from .inference.service import shared_stats
+        from .metrics import detector_lines, job_lines, live_lines
+
+        lines = job_lines(get_queue().stats()) + detector_lines(shared_stats())
+        lines += live_lines([{"id": k, **v} for k, v in list(_live_sessions.items())])
+        return Response("".join(lines), media_type="text/plain; version=0.0.4")
 
     # ----------------------------------------------------------------- live
     @app.websocket("/ws/live")
@@ -624,7 +539,27 @@ def create_app() -> FastAPI:
             await ws.send_json({"type": "error", "detail": why})
             await ws.close()
             return
-        session = LiveSession(detector=LIVE_DETECTOR_FACTORY() if LIVE_DETECTOR_FACTORY else None)
+        if LIVE_DETECTOR_FACTORY is not None:
+            detector = LIVE_DETECTOR_FACTORY()
+        else:
+            from .inference.service import shared_detector
+
+            detector = shared_detector("nano")
+        session = LiveSession(detector=detector)
+        sid = uuid.uuid4().hex[:8]
+        _live_sessions[sid] = {"fps": 0.0, "proc_ms": 0.0}
+        tick = {"t": None}
+
+        def process(image, t=None):
+            result = session.process(image) if t is None else session.process(image, t)
+            now = time.monotonic()
+            rec = _live_sessions.get(sid)
+            if rec is not None:
+                if tick["t"] is not None and now > tick["t"]:
+                    rec["fps"] = round(0.9 * rec["fps"] + 0.1 / (now - tick["t"]), 2)
+                rec["proc_ms"] = round(float(result.get("proc_ms") or 0.0), 1)
+            tick["t"] = now
+            return result
         stream_task: asyncio.Task | None = None
         send_lock = asyncio.Lock()
         # Server-read streams pause while the user calibrates on a frozen frame,
@@ -661,7 +596,7 @@ def create_app() -> FastAPI:
 
             async def process_and_send(image):
                 nonlocal last_jpg, last_image
-                result = await asyncio.to_thread(session.process, image, n / fps)
+                result = await asyncio.to_thread(process, image, n / fps)
                 ok, jpg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 80])
                 last_jpg, last_image = jpg.tobytes(), image
                 async with send_lock:
@@ -721,7 +656,7 @@ def create_app() -> FastAPI:
                     if image is None:
                         await send_json({"type": "error", "detail": "could not decode frame"})
                         continue
-                    result = await asyncio.to_thread(session.process, image)
+                    result = await asyncio.to_thread(process, image)
                     await send_json({"type": "result", **result})
                     continue
                 try:
@@ -780,6 +715,7 @@ def create_app() -> FastAPI:
         except WebSocketDisconnect:
             pass
         finally:
+            _live_sessions.pop(sid, None)
             if stream_task:
                 stream_task.cancel()
 

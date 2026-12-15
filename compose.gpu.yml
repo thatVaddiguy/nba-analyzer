@@ -1,0 +1,76 @@
+# GPU deployment: one inference service per GPU holds the detector and batches
+# frames from every live stream and extraction worker. The web server and the
+# workers use the small "lite" image and send frames to it.
+#
+#   docker compose -f docker-compose.yml -f compose.gpu.yml up --build --scale worker=4
+#
+# Needs an NVIDIA driver and the NVIDIA Container Toolkit on the host.
+services:
+  valkey:
+    image: valkey/valkey:8-alpine
+    command: ["valkey-server", "--save", "60", "1", "--appendonly", "yes"]
+    volumes:
+      - valkey:/data
+    healthcheck:
+      test: ["CMD", "valkey-cli", "ping"]
+      interval: 10s
+      timeout: 3s
+    restart: unless-stopped
+
+  inference:
+    build:
+      context: .
+      target: gpu
+      args:
+        TORCH_INDEX: ${TORCH_INDEX:-https://download.pytorch.org/whl/cu124}
+    image: court-replay:gpu
+    command: ["court-replay", "inference", "--port", "7000", "--device", "cuda"]
+    environment:
+      COURT_REPLAY_BATCH: ${COURT_REPLAY_BATCH:-16}
+      COURT_REPLAY_BATCH_WAIT_MS: ${COURT_REPLAY_BATCH_WAIT_MS:-8}
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:7000/health', timeout=4)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 60s
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+    restart: unless-stopped
+
+  court-replay:
+    build:
+      target: lite
+    image: court-replay:lite
+    environment:
+      COURT_REPLAY_REDIS: redis://valkey:6379/0
+      COURT_REPLAY_INFERENCE: http://inference:7000
+    depends_on:
+      valkey:
+        condition: service_healthy
+      inference:
+        condition: service_started
+
+  worker:
+    image: court-replay:lite
+    command: ["court-replay", "worker", "--queues", "gpu,default"]
+    environment:
+      COURT_REPLAY_REDIS: redis://valkey:6379/0
+      COURT_REPLAY_INFERENCE: http://inference:7000
+    volumes:
+      - ./data:/data
+    depends_on:
+      valkey:
+        condition: service_healthy
+      court-replay:
+        condition: service_started
+    healthcheck:
+      disable: true
+    restart: unless-stopped
+
+volumes:
+  valkey:

@@ -31,9 +31,24 @@ COURT_REPLAY_TARGET=lite docker compose up --build
 ```
 
 Clips and uploaded videos are kept in `./data`. Set `COURT_REPLAY_PORT` to use
-another port. To use an NVIDIA GPU, build with
-`--build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124` and run with
-`--gpus all`.
+another port.
+
+### Scaling out and GPUs
+For an NVIDIA GPU, or to run jobs on separate workers, use one of the compose
+override files:
+
+```bash
+# Durable job queue (Valkey) and CPU workers
+docker compose -f docker-compose.yml -f compose.queue.yml up --build --scale worker=3
+# One GPU inference service shared by every live stream and worker
+docker compose -f docker-compose.yml -f compose.gpu.yml up --build --scale worker=4
+```
+
+Detection is batched: frames from every live stream and extraction job going
+to the same model share forward passes. Jobs show their place in line and can
+be cancelled, and job history survives restarts. `/api/metrics` serves
+Prometheus metrics. Details, settings and sizing are in
+[docs/deploy.md](docs/deploy.md).
 
 Open the app and press **Generate demo game**: it creates a simulated 5-on-5
 game, so you can try everything without any data.
@@ -194,7 +209,8 @@ the tracking (10 Hz), and **Save clip** opens it in the full replay viewer.
 How it works: the browser sends JPEG frames over a WebSocket, scaled down to
 960 px wide. It sends the next frame only once a result comes back, so a slow
 detector drops frames rather than falling behind. On CPU the nano model runs at
-a few frames per second; with a GPU it is close to real time. The protocol is in
+a few frames per second; with a GPU it is close to real time, and several
+streams share one batched detector. The protocol is in
 [docs/live.md](docs/live.md).
 
 ## Command line
@@ -207,6 +223,8 @@ court-replay extract game.mp4 --calibration cal.json -o data/clips/game --start 
 court-replay extract game.mp4 --auto-calibrate -o data/clips/game   # no clicks
 court-replay stats data/clips/q2
 court-replay serve --host 0.0.0.0 --port 8000
+court-replay worker --redis redis://localhost:6379/0           # run queued jobs
+court-replay inference --device cuda --batch 16 --port 7000   # shared GPU detector
 ```
 
 ## How the stats work (and what they are not)
@@ -243,7 +261,10 @@ src/court_replay/
   importers.py     SportVU and CSV
   live.py          real-time session: tracking, team split, running stats
   youtube.py       YouTube links through yt-dlp: resolve a stream, or download and keep
-  server.py        FastAPI: REST API, jobs, WebSocket /ws/live, static web app
+  server.py        FastAPI: REST API, WebSocket /ws/live, static web app
+  jobs/            job queue: in-process threads or RQ workers on Valkey; job history
+  inference/       batched detector, inference service and its HTTP client
+  metrics.py       Prometheus text for /api/metrics
   extract/         calibration, homography, camera motion, detector, tracker, teams, pipeline
   web/             vanilla JS + Canvas viewer (no build step)
 tests/             unit and end-to-end tests (synthetic broadcast video with known truth)
@@ -280,7 +301,7 @@ plan in [docs/roadmap](docs/roadmap/README.md).
 | Terminal | Scouting and game reports (HTML/PDF) | `feature/scouting-reports` |
 | Platform | Collaboration: accounts, shared annotations, playlists, roles | `feature/collaboration` |
 | Platform | Public API, Python SDK and Excel/Sheets export | `feature/public-api-sdk` |
-| Platform | GPU scaling: batched inference, multi-stream live, job workers | `feature/gpu-scaling` |
+| Platform | ✅ GPU scaling: batched inference, multi-stream live, job workers. Merged into `main` (not yet benchmarked on a real GPU) | `feature/gpu-scaling` |
 
 ## Notes
 

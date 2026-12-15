@@ -526,8 +526,13 @@ export async function openCalibrate(root, vid) {
     try { job = await api(`/api/jobs/${id}`); } catch (err) { toast(err.message, 'error'); return; }
     jobBox.replaceChildren(
       el('div', { class: 'progress' }, el('div', { class: 'bar', style: { width: `${Math.round(job.progress * 100)}%` } })),
-      el('div', { class: job.state === 'error' ? 'warn' : 'muted' }, `${job.state}: ${job.message}`),
-      job.state === 'done' ? el('a', { class: 'btn primary', href: `#/clip/${encodeURIComponent(job.clip_id)}` }, 'Open replay →') : null);
+      el('div', { class: job.state === 'error' ? 'warn' : 'muted' },
+        job.state === 'queued' && job.position ? `queued: ${job.position === 1 ? 'next to start' : `#${job.position} in line`}` : `${job.state}: ${job.message}`),
+      job.state === 'done' ? el('a', { class: 'btn primary', href: `#/clip/${encodeURIComponent(job.clip_id)}` }, 'Open replay →') : null,
+      job.state === 'queued' || job.state === 'running' ? el('button', {
+        class: 'btn ghost small', title: 'Stop this extraction',
+        onclick: async () => { try { await api(`/api/jobs/${id}`, { method: 'DELETE' }); } catch (err) { toast(err.message, 'error'); } },
+      }, job.cancel ? 'Cancelling…' : '✕ Cancel') : null);
     if (job.state === 'queued' || job.state === 'running') setTimeout(() => poll(id), 800);
   }
 

@@ -26,9 +26,12 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8", "httpx>=0.27"]
-# torch is installed separately (CPU wheels) in the Docker "full" target.
+dev = ["pytest>=8", "httpx>=0.27", "rq>=2", "redis>=5", "fakeredis>=2.20"]
+# torch is installed separately (CPU or CUDA wheels) in the Docker "full" and "gpu" targets.
 extract = ["rfdetr>=1.2"]
+# Job queue with separate worker processes: RQ (BSD-2) on a Redis-protocol
+# broker such as Valkey (BSD-3).
+queue = ["rq>=2", "redis>=5"]
 
 [project.scripts]
 court-replay = "court_replay.cli:main"

@@ -17,6 +17,9 @@ class Detector(Protocol):
 
 
 def select_device(device: str = "auto") -> str:
+    """'auto' picks CUDA, then Apple MPS, then CPU. COURT_REPLAY_DEVICE overrides 'auto'."""
+    if device == "auto":
+        device = os.environ.get("COURT_REPLAY_DEVICE") or "auto"
     if device != "auto":
         return device
     import torch
@@ -41,6 +44,26 @@ class RFDetrDetector:
         self.person_conf, self.ball_conf = person_conf, ball_conf
         self.class_map = {1: "person", 37: "ball"}
         self._model = None
+        self._fp16 = None
+
+    def _use_fp16(self) -> bool:
+        """Half precision on CUDA (COURT_REPLAY_FP16=0 turns it off); full precision elsewhere."""
+        if self._fp16 is None:
+            flag = (os.environ.get("COURT_REPLAY_FP16") or "auto").lower()
+            self._fp16 = flag not in ("0", "false", "no", "off") and select_device(self.device).startswith("cuda")
+        return self._fp16
+
+    def _predict(self, images, threshold):
+        model = self._load()
+        if self._use_fp16():
+            import torch
+
+            try:
+                with torch.autocast("cuda", dtype=torch.float16):
+                    return model.predict(images, threshold=threshold)
+            except RuntimeError:
+                self._fp16 = False  # this model/driver can't: stay in full precision
+        return model.predict(images, threshold=threshold)
 
     def _load(self):
         if self._model is None:
@@ -66,10 +89,8 @@ class RFDetrDetector:
         rows, pending = [], []
 
         def flush():
-            preds = self._load().predict(
-                [cv2.cvtColor(im, cv2.COLOR_BGR2RGB) for _, im in pending],
-                threshold=min(self.person_conf, self.ball_conf),
-            )
+            preds = self._predict([cv2.cvtColor(im, cv2.COLOR_BGR2RGB) for _, im in pending],
+                                  min(self.person_conf, self.ball_conf))
             if not isinstance(preds, list):
                 preds = [preds]
             for (f, _), det in zip(pending, preds, strict=True):
