@@ -426,7 +426,7 @@ export async function openCalibrate(root, vid) {
           el('button', { onclick: () => go(kk.frame), title: f?.auto ? `Found automatically, score ${kk.score}` : ok ? `RMS ${f.rms.toFixed(2)} ft` : 'Needs 4+ floor points' }, `${fmtTime(kk.frame / info.fps)} ${f?.auto ? '✨' : ok ? '✓' : '…'}`),
           el('button', { class: 'x', title: 'Remove keyframe', onclick: () => { S.keyframes = S.keyframes.filter((x) => x !== kk); refresh(); } }, '✕'));
       }),
-      S.keyframes.length ? null : el('span', { class: 'muted' }, 'none yet'));
+      ...(S.keyframes.length ? [] : [el('span', { class: 'muted' }, 'none yet')]));
     drawDiagram();
     draw();
   }

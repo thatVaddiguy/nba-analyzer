@@ -47,9 +47,11 @@ def main(argv: list[str] | None = None) -> int:
     v.add_argument("--host", default="127.0.0.1")
     v.add_argument("--port", type=int, default=8000)
 
-    e = sub.add_parser("extract", help="footage + calibration.json -> clip (needs the extract extra)")
+    e = sub.add_parser("extract", help="footage + calibration.json (or --auto-calibrate) -> clip (needs the extract extra)")
     e.add_argument("video", type=Path)
-    e.add_argument("--calibration", type=Path, required=True)
+    e.add_argument("--calibration", type=Path, help="keyframes from the calibration page")
+    e.add_argument("--auto-calibrate", action="store_true",
+                   help="find the court automatically (at the start, after cuts, every few seconds)")
     e.add_argument("-o", "--out", type=Path, required=True)
     e.add_argument("--start", type=float, default=0.0)
     e.add_argument("--end", type=float)
@@ -90,8 +92,11 @@ def main(argv: list[str] | None = None) -> int:
         from .extract.calibration import Calibration
         from .extract.pipeline import ExtractOptions, extract
 
-        cal = Calibration.from_json(json.loads(args.calibration.read_text()))
-        opts = ExtractOptions(args.start, args.end, args.stride, args.home_name, args.away_name, args.detector, args.home_attacks)
+        if args.calibration is None and not args.auto_calibrate:
+            p.error("extract needs --calibration or --auto-calibrate")
+        cal = Calibration.from_json(json.loads(args.calibration.read_text())) if args.calibration else None
+        opts = ExtractOptions(args.start, args.end, args.stride, args.home_name, args.away_name, args.detector,
+                              args.home_attacks, auto_calibrate=args.auto_calibrate)
         extract(args.video, cal, args.out, opts, lambda f, m: print(f"{f:5.0%} {m}", file=sys.stderr))
         print(f"wrote {args.out}", file=sys.stderr)
     return 0

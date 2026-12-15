@@ -120,6 +120,11 @@ video has two actions:
 - **⌖ Full replay**: calibrate and extract it into a replay with a box score,
   shot chart and the rest.
 
+Right after a download or upload, the server looks for the court in frames
+sampled every 4 seconds (see [Automatic court calibration](#automatic-court-calibration)),
+so the video is usually ready to analyse without clicking anything. The panel
+shows "court found (score)" or "not calibrated".
+
 On the Live page, **▶ YouTube** can also stream a link without saving it, which
 is the only option for a live broadcast. Uploaded files are listed in the same
 panel.
@@ -132,6 +137,36 @@ minutes are refused; change the limit with `COURT_REPLAY_YOUTUBE_MAX_MINUTES`.
 Downloading is against YouTube's terms unless you own the video or have
 permission, so use footage you have the rights to.
 
+### Automatic court calibration
+The court lines are found without clicks. The server extracts a line mask
+(thin bright bars with little colour, players masked out) and searches over
+broadcast camera poses: pan, tilt, zoom and camera position. It refines the
+best poses against the mask and scores each by F1: how many projected court
+lines land on painted lines, and how many painted lines the model explains.
+A fit is kept only if it scores at least 0.45, the camera is on the near
+sideline, and enough of the court is in view. Close-ups, crowd shots and
+graphics give no fit rather than a wrong one. A frame takes about 1 s on CPU
+without a prior, and less when the previous fit is used as a starting point.
+
+Where it runs:
+
+- **After every download and upload**: frames sampled every 4 s become "auto"
+  keyframes in `calibration.json`.
+- **On the calibration page**: **✨ Find court here** fits the current frame,
+  and **✨ Whole video** samples the whole video. Auto keyframes show dashed
+  lines and a ✨. Moving any point turns the keyframe into a manual one.
+  Clicked keyframes always win over automatic ones.
+- **During extraction** (the "Find the court automatically" box, on by
+  default): the court is re-found at the start, after every camera cut, and
+  every 8 seconds, so cuts to another angle no longer break tracking.
+- **In the live overlay** (**✨ Auto court**, on by default): the same happens
+  at the start and after cuts, with a re-check every 5 s. A hand calibration
+  wins until the camera cuts away.
+
+Auto-calibration is tuned on synthetic broadcast renders. Real arenas with
+busy floor art or heavy graphics may need a manual keyframe; that is what the
+Calibrate tools are for.
+
 ### Live overlay on real-time footage
 Open **● Live overlay** and choose a source:
 
@@ -143,7 +178,8 @@ Open **● Live overlay** and choose a source:
 - **Stream URL**: the server reads `rtsp://`, `rtmp://`, `http(s)://` (HLS),
   `udp://` or `srt://` itself.
 
-Press **Calibrate**: the frame freezes so you can click four or more landmarks.
+The court is found automatically (**✨ Auto court**). To place it by hand, press
+**Calibrate**: the frame freezes so you can click four or more landmarks.
 Then the overlay follows the camera as it pans and draws on the video:
 
 - court lines, floor rings and boxes in team colours;
@@ -168,6 +204,7 @@ court-replay demo --seconds 120 --seed 3 -o data/clips/demo
 court-replay import sportvu 0021500495.7z --period 2 --start 300 --end 420 -o data/clips/q2
 court-replay import csv tracks.csv --fps 25 --units m --origin corner -o data/clips/mine
 court-replay extract game.mp4 --calibration cal.json -o data/clips/game --start 60 --end 90 --detector small
+court-replay extract game.mp4 --auto-calibrate -o data/clips/game   # no clicks
 court-replay stats data/clips/q2
 court-replay serve --host 0.0.0.0 --port 8000
 ```
@@ -221,7 +258,7 @@ plan in [docs/roadmap](docs/roadmap/README.md).
 
 | Area | Feature | Branch |
 | --- | --- | --- |
-| Tracking | Automatic court calibration (no clicking landmarks; handles camera cuts) | `feature/auto-calibration` |
+| Tracking | ✅ Automatic court calibration (no clicking landmarks; handles camera cuts). Merged into `main` | `feature/auto-calibration` |
 | Tracking | Player identification: jersey-number OCR, rosters, re-identification | `feature/player-identification` |
 | Tracking | 3D ball tracking: ball detector + flight physics, release angle, arc | `feature/ball-3d-tracking` |
 | Tracking | Pose estimation: shooting form, jump height, fatigue signals | `feature/pose-estimation` |

@@ -22,6 +22,7 @@ while the server is reading a stream itself.
 | `pause` | | pause a server-read stream; the server re-sends the frame it stopped on, then `paused` |
 | `resume` | | resume; after a `calibrate`, the frame it paused on is processed again first, as the anchor for camera tracking |
 | `stop_stream` | | stop reading the stream |
+| `autocalibrate` | `on: bool` | find the court automatically at the start, after camera cuts and every 5 s; replies `{"type": "autocalibrate", "on"}`. A `calibrate` by hand wins until the camera cuts away |
 
 Landmark names are the keys of `LANDMARKS` in
 `src/court_replay/extract/court_model.py`, e.g. `left_far_corner`,
@@ -70,7 +71,11 @@ JPEG it refers to, so the browser can draw the overlay on exactly that frame.
   the ball is not found.
 - `spacing` is the area of each team's convex hull, in square feet.
   `fastest` lists the top three current speeds, in mph.
-- `lost: true` appears when camera tracking failed: recalibrate.
+- `lost: true` appears when camera tracking failed: recalibrate. With
+  `autocalibrate` on, players aren't placed until the court is found again.
+- `calib`: `{"source": "auto" | "manual", "score"}`, present once calibrated.
+- `recalibrated`: `{"source": "auto", "score", "error_px", "after": "start" | "cut" | "check"}`
+  on a frame where the court was found automatically.
 
 
 Team labels come from shirt-colour clustering. They settle after a few seconds
@@ -86,3 +91,11 @@ changes, the calibration is rescaled.
 | `GET` | `/api/jobs?kind=youtube&active=true` | downloads in progress or just finished; a finished job has `video_id` |
 | `GET` | `/api/videos` | stored videos, newest first, with `size_bytes`, `source`, `source_url`, `calibrated` |
 | `DELETE` | `/api/videos/{id}` | remove a stored video (extracted clips keep their own copy) |
+| `POST` | `/api/videos/{id}/autocalibrate` `{"every_s", "start", "end"}` | find the court in sampled frames; returns a job (`kind: "autocalibrate"`, `result: {found, tried, keyframes, score}`). Uploads start one by themselves; YouTube jobs calibrate after downloading |
+| `POST` | `/api/videos/{id}/autocalibrate/{frame}` | find the court in one frame; returns a keyframe, or 422 when no court is found |
+
+`GET /api/videos` also gives `keyframes`, `auto_keyframes` and
+`calibration_score`. In `calibration.json`, an automatic keyframe has
+`"source": "auto"`, `score`, `homography` (court feet → image pixels, 3×3) and
+`rims`, alongside the usual `points`. Hand-clicked keyframes have no `source`,
+or `"source": "manual"`.
