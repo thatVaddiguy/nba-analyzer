@@ -1,0 +1,19 @@
+# Apple Silicon Macs: the detector runs natively on the Mac's GPU (Metal),
+# because containers on macOS can't reach it. Start it first, then the app:
+#
+#   scripts/mac-inference.sh                                    # terminal 1
+#   docker compose -f docker-compose.yml -f compose.mac.yml up --build   # terminal 2
+#
+# The app container is the small "lite" image; it sends frames to the
+# detector at host.docker.internal. See docs/apple-silicon.md.
+services:
+  court-replay:
+    build:
+      target: lite
+    image: court-replay:lite
+    environment:
+      COURT_REPLAY_INFERENCE: ${COURT_REPLAY_INFERENCE:-http://host.docker.internal:7000}
+    extra_hosts:
+      # Docker Desktop and OrbStack define this name already; Colima and
+      # plain Docker Engine need it mapped to the host.
+      - "host.docker.internal:host-gateway"

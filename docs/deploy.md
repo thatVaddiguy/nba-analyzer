@@ -1,6 +1,6 @@
 # Deploying and scaling
 
-court-replay runs in three shapes. They use the same image, code and data
+court-replay runs in four shapes. They use the same image, code and data
 folder; only environment variables and the compose file differ.
 
 | Shape | Command | Jobs run in | Detector runs in |
@@ -8,6 +8,7 @@ folder; only environment variables and the compose file differ.
 | One container (default) | `docker compose up --build` | threads in the web server | the web server (CPU, or GPU with the `gpu` image) |
 | Queue + CPU workers | `docker compose -f docker-compose.yml -f compose.queue.yml up --build --scale worker=3` | `worker` containers, through Valkey | each worker |
 | GPU | `docker compose -f docker-compose.yml -f compose.gpu.yml up --build --scale worker=4` | `worker` containers, through Valkey | one `inference` container per GPU, shared by everyone |
+| Apple Silicon Mac | `scripts/mac-inference.sh`, then `docker compose -f docker-compose.yml -f compose.mac.yml up --build` | threads in the web server | a native process on the Mac's GPU (Metal), see [apple-silicon.md](apple-silicon.md) |
 
 ## One container
 
@@ -76,7 +77,7 @@ throughput figures are published.
 | `COURT_REPLAY_REDIS` | unset | broker URL, e.g. `redis://valkey:6379/0`; unset means in-process jobs |
 | `COURT_REPLAY_INFERENCE` | unset | inference service URL, e.g. `http://inference:7000`; unset means a local detector |
 | `COURT_REPLAY_DEVICE` | `auto` | `cuda`, `cuda:1`, `mps` or `cpu` for a local detector |
-| `COURT_REPLAY_FP16` | `auto` | half precision on CUDA; `0` turns it off |
+| `COURT_REPLAY_FP16` | `auto` | half precision on CUDA; `1` also tries it on Apple GPUs (`mps`); `0` turns it off |
 | `COURT_REPLAY_BATCH` | 8 | largest detector batch |
 | `COURT_REPLAY_BATCH_WAIT_MS` | 8 | how long to wait to fill a batch |
 | `COURT_REPLAY_GPU_WORKERS` | 1 | extraction jobs at once (in-process queue) |

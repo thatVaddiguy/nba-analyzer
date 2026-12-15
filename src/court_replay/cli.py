@@ -73,6 +73,12 @@ def main(argv: list[str] | None = None) -> int:
     inf.add_argument("--batch", type=int, help="largest batch (default: $COURT_REPLAY_BATCH or 8)")
     inf.add_argument("--wait-ms", type=float, help="how long to wait to fill a batch (default 8)")
 
+    dv = sub.add_parser("device", help="show the device the detector will use (CUDA, Apple MPS or CPU)")
+    dv.add_argument("--device", default="auto", help="auto, cuda, cuda:1, mps or cpu")
+    dv.add_argument("--bench", type=int, default=0, metavar="N",
+                    help="also time N frames through the detector (needs the extract extra)")
+    dv.add_argument("--detector", default="nano")
+
     args = p.parse_args(argv)
     clips = data_dir() / "clips"
     if args.cmd == "demo":
@@ -128,6 +134,16 @@ def main(argv: list[str] | None = None) -> int:
         queues = [Queue(name.strip(), connection=conn) for name in args.queues.split(",") if name.strip()]
         print(f"worker on {', '.join(q.name for q in queues)}", file=sys.stderr)
         Worker(queues, connection=conn).work(burst=args.burst)
+    elif args.cmd == "device":
+        from .inference.service import device_info
+
+        info = device_info(args.device)
+        print(json.dumps(info, indent=1))
+        if info["device"] is None:
+            print("PyTorch is not installed: detection is unavailable (see the extract extra).", file=sys.stderr)
+            return 1
+        if args.bench:
+            print(json.dumps(_bench(args.detector, args.device, args.bench)))
     elif args.cmd == "inference":
         import uvicorn
 
@@ -137,6 +153,24 @@ def main(argv: list[str] | None = None) -> int:
         uvicorn.run(create_inference_app(args.device, args.batch, args.wait_ms), host=args.host, port=args.port,
                     log_level="warning")
     return 0
+
+
+def _bench(size: str, device: str, n: int) -> dict:
+    """Frames per second of the detector on 1280x720 frames (after a warm-up)."""
+    import time
+
+    import numpy as np
+
+    from .extract.detect import RFDetrDetector, select_device
+
+    det = RFDetrDetector(size=size, device=device)
+    image = np.random.default_rng(0).integers(0, 255, (720, 1280, 3), dtype=np.uint8)
+    det.detect([(0, image)] * det.batch)  # loads the model and warms the GPU up
+    t = time.perf_counter()
+    det.detect([(i, image) for i in range(n)])
+    dt = time.perf_counter() - t
+    return {"device": select_device(device), "detector": size, "frames": n, "fps": round(n / dt, 1),
+            "fp16": det._use_fp16()}
 
 
 if __name__ == "__main__":
