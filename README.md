@@ -185,6 +185,39 @@ src/court_replay/
 tests/             unit and end-to-end tests (synthetic broadcast video with known truth)
 ```
 
+## Roadmap: toward a terminal for NBA analytics
+
+The goal is a Bloomberg-style terminal for basketball: every game, live and
+historical, with tracking, video and stats in one keyboard-driven workspace.
+Each feature below has its own branch, cut from `main`, and a step-by-step
+plan in [docs/roadmap](docs/roadmap/README.md).
+
+| Area | Feature | Branch |
+| --- | --- | --- |
+| Tracking | Automatic court calibration (no clicking landmarks; handles camera cuts) | `feature/auto-calibration` |
+| Tracking | Player identification: jersey-number OCR, rosters, re-identification | `feature/player-identification` |
+| Tracking | 3D ball tracking: ball detector + flight physics, release angle, arc | `feature/ball-3d-tracking` |
+| Tracking | Pose estimation: shooting form, jump height, fatigue signals | `feature/pose-estimation` |
+| Tracking | Multi-camera fusion | `feature/multi-camera-fusion` |
+| Data | Play-by-play sync: official events, scores and names aligned to tracking | `feature/play-by-play-sync` |
+| Data | Live game feed: scoreboard ticker and streaming play-by-play for every game | `feature/live-game-feed` |
+| Data | Data warehouse: games, players, seasons, events in DuckDB/Parquet, plus backfill | `feature/data-warehouse` |
+| Analytics | Shot quality (expected points) and shot-making over expectation | `feature/shot-quality-model` |
+| Analytics | Play-type classifier: pick-and-roll, iso, post-up, handoff, transition | `feature/play-type-classifier` |
+| Analytics | Defensive analytics: matchups, switches, help, contests, rim protection | `feature/defensive-analytics` |
+| Analytics | Lineup analytics: stints, on/off, net rating | `feature/lineup-analytics` |
+| Analytics | Live win probability and leverage | `feature/win-probability` |
+| Analytics | Similarity search: "plays like this", "players like this" | `feature/similarity-search` |
+| Analytics | Projections, with optional comparison to market lines | `feature/projections-and-props` |
+| Terminal | Terminal workspace: command line with function codes, docked panels, watchlists | `feature/terminal-workspace` |
+| Terminal | Clip search: query a video library into playlists | `feature/clip-search` |
+| Terminal | Alerts: streaks, runs, lineup changes, fatigue, foul trouble | `feature/alerts` |
+| Terminal | Natural-language questions answered over the data, with sources | `feature/natural-language-query` |
+| Terminal | Scouting and game reports (HTML/PDF) | `feature/scouting-reports` |
+| Platform | Collaboration: accounts, shared annotations, playlists, roles | `feature/collaboration` |
+| Platform | Public API, Python SDK and Excel/Sheets export | `feature/public-api-sdk` |
+| Platform | GPU scaling: batched inference, multi-stream live, job workers | `feature/gpu-scaling` |
+
 ## Notes
 
 - The server is meant for your own machine or LAN. It has no authentication,
