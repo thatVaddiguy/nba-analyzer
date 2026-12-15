@@ -1,0 +1,200 @@
+# court-replay
+
+Turn basketball broadcast footage, live video, or open tracking data into an
+interactive replay with live stats. It runs in a Docker container and serves a
+web app with no build step.
+
+It is a basketball take on the idea behind football's *pitch-replay*: player
+and ball positions in court coordinates feed a 2D/3D replay viewer that works
+out possession, passes, shots and box scores as the clip plays.
+
+```
+footage ─┐                          ┌─ 2D / 3D replay, trails, heat, spacing, pass lanes
+live ────┼─► tracking (court feet) ─┼─ box score, shot chart, plays, player and team panels
+SportVU ─┤                          └─ live overlay drawn on the video itself
+CSV ─────┘
+```
+
+## Quick start (Docker)
+
+```bash
+docker compose up --build          # http://localhost:8000
+```
+
+That builds the **full** image (CPU PyTorch + the RF-DETR detector), so you can
+extract footage and use the live overlay. For the viewer, demo games and the
+importers alone, build the much smaller **lite** image:
+
+```bash
+COURT_REPLAY_TARGET=lite docker compose up --build
+# or: docker build --target lite -t court-replay:lite . && docker run -p 8000:8000 -v $PWD/data:/data court-replay:lite
+```
+
+Clips and uploaded videos are kept in `./data`. Set `COURT_REPLAY_PORT` to use
+another port. To use an NVIDIA GPU, build with
+`--build-arg TORCH_INDEX=https://download.pytorch.org/whl/cu124` and run with
+`--gpus all`.
+
+Open the app and press **Generate demo game**: it creates a simulated 5-on-5
+game, so you can try everything without any data.
+
+## Without Docker
+
+```bash
+pip install -e ".[dev]"            # viewer, importers, stats
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+pip install -e ".[extract]"        # footage extraction and live overlay
+court-replay demo --serve          # writes a demo clip and opens the viewer on :8000
+pytest
+```
+
+## What you can do
+
+### Replay viewer
+- **2D and 3D** views: press `V` to switch, drag to pan or orbit, scroll to zoom
+  (3D shows ball height and shot arcs).
+- **Layers**: trails, player labels (name, number or speed), space control
+  (Voronoi), heat maps per team or player, team spacing hulls, pass lanes,
+  defensive matchups, follow-ball camera, on-court HUD. Choose from three court
+  themes.
+- **Timeline** shaded by possession and marked with shots, passes, turnovers and
+  rebounds. Click to seek, shift-drag to loop a section, and use `[` and `]` to
+  jump between plays.
+- **Side panel**: sortable box score, play-by-play list (filter it and click to
+  jump), shot chart with made/missed and twos/threes, player cards (speed graph,
+  distance, heat map; editable name, number, position and team), and a team
+  comparison (possession, passing, spacing, distance, top speed). Team names and
+  colours can be edited too.
+- **Tools**: draw on the court (`D`), measure distances (`M`), export a PNG,
+  record a WebM of the view, download the tracking as CSV.
+- **Video sync**: clips extracted from footage play the source video next to the
+  replay, with detection boxes drawn on top.
+
+Press `?` in the viewer for the full list of shortcuts:
+
+| Key | Action | Key | Action |
+| --- | --- | --- | --- |
+| Space | play / pause | V | 2D ↔ 3D |
+| ← → | seek 5 s (Shift: 1 s) | , . | step one frame |
+| ↑ ↓, 1–8 | playback speed | [ ] | previous / next play |
+| T | trails | L | cycle labels |
+| C | space control | H | cycle heat map |
+| S | spacing hulls | P | pass lanes |
+| G | matchups | F | follow the ball |
+| I | HUD | N | next player (when one is selected) |
+| D / M | draw / measure | X | clear drawings |
+| R | restart (or loop start) | Esc | deselect |
+
+### Data sources
+1. **Demo game**: a simulated game with dribbles, passes, steals, shot arcs,
+   rebounds and a clock, plus ground truth that the tests check stats against.
+2. **NBA SportVU** (2015–16 open tracking logs, `.json` or `.7z`): pick a period
+   and time range. Duplicate moments are dropped, and gaps become cuts.
+3. **CSV**: columns `frame` (or `t`), `track_id`, `role`, `x`, `y`, and optionally
+   `z`, `observed`, `confidence`, `name`, `number`, in feet or
+   metres, from the court's centre or a corner. See
+   [docs/tracking-format.md](docs/tracking-format.md).
+4. **Broadcast footage** (full image): upload a video, then click 4 or more
+   court landmarks on one or more keyframes. Rims count too (they sit 10 ft up,
+   so they're kept out of the floor homography and used for shots). Then run
+   extraction. The pipeline:
+   - follows the camera by chaining optical-flow homographies between your
+     keyframes, with people masked out;
+   - finds people and the ball with RF-DETR (Apache-2.0, COCO weights);
+   - tracks players on the court plane with Hungarian matching and a motion
+     model, filling short gaps;
+   - splits teams by clustering shirt colours (CIELAB 2-means); striped,
+     low-chroma shirts become referees;
+   - places the ball on the ground under its holder, at the rim, or
+     interpolated, and marks each point as observed or estimated.
+
+### Live overlay on real-time footage
+Open **● Live overlay** and choose a source:
+
+- **Camera**: a webcam or capture card (a broadcast feed through HDMI).
+- **Screen / tab**: share a browser tab or window that shows a game stream.
+- **Video file**: played in real time, as if live.
+- **Stream URL**: the server reads `rtsp://`, `rtmp://`, `http(s)://` (HLS),
+  `udp://` or `srt://` itself.
+
+Press **Calibrate**: the frame freezes so you can click four or more landmarks.
+Then the overlay follows the camera as it pans and draws on the video:
+
+- court lines, floor rings and boxes in team colours;
+- labels for speed, distance and tracker ID;
+- trails, spacing hulls and pass lanes;
+- a radar minimap.
+
+The side panel shows possession, passes, turnovers, spacing, the players in
+view and timings (overlay fps, server ms/frame, round trip). **Record** keeps
+the tracking (10 Hz), and **Save clip** opens it in the full replay viewer.
+
+How it works: the browser sends JPEG frames over a WebSocket, scaled down to
+960 px wide. It sends the next frame only once a result comes back, so a slow
+detector drops frames rather than falling behind. On CPU the nano model runs at
+a few frames per second; with a GPU it is close to real time. The protocol is in
+[docs/live.md](docs/live.md).
+
+## Command line
+
+```bash
+court-replay demo --seconds 120 --seed 3 -o data/clips/demo
+court-replay import sportvu 0021500495.7z --period 2 --start 300 --end 420 -o data/clips/q2
+court-replay import csv tracks.csv --fps 25 --units m --origin corner -o data/clips/mine
+court-replay extract game.mp4 --calibration cal.json -o data/clips/game --start 60 --end 90 --detector small
+court-replay stats data/clips/q2
+court-replay serve --host 0.0.0.0 --port 8000
+```
+
+## How the stats work (and what they are not)
+
+All stats come from positions alone, with no play-by-play feed:
+
+- **Ownership**: the nearest player within 3 ft of a ball that is low (≤ 8 ft)
+  and slow (≤ 30 ft/s). Hysteresis keeps it from flickering between players
+  close together.
+- **Passes**: ownership changes between team-mates. **Turnovers/steals**:
+  ownership changes between teams with no shot in between.
+- **Shots**: a free ball that reaches a rim (within 2.2 ft, 8.5–14 ft up). It
+  counts as made if it drops through 10 ft at the rim. Threes come from where
+  the shooter last touched the ball.
+- **Rebounds**, **assists** (a made shot within 4 s of catching a team-mate's
+  pass), **shot contest** (nearest defender at release),
+  **possession**, **distance**, **speed** (smoothed, with tracking glitches
+  removed) and **spacing** (convex-hull area).
+
+On the demo game, the test suite checks these against the simulator's ground
+truth: shots match exactly, and passes are within a few. On real footage they
+are only as good as the tracking. The broadcast camera shows only part of the
+court, players hide each other, and the ball is often hidden, so treat
+extracted and live stats as estimates. Clips record which points were seen and
+which were filled in.
+
+## Project layout
+
+```
+src/court_replay/
+  tracking.py      clip format (match.json + frames.parquet + clock.parquet)
+  stats.py         ownership, events, box score, spacing
+  synthetic.py     5-on-5 simulator for the demo game and tests
+  importers.py     SportVU and CSV
+  live.py          real-time session: tracking, team split, running stats
+  server.py        FastAPI: REST API, jobs, WebSocket /ws/live, static web app
+  extract/         calibration, homography, camera motion, detector, tracker, teams, pipeline
+  web/             vanilla JS + Canvas viewer (no build step)
+tests/             unit and end-to-end tests (synthetic broadcast video with known truth)
+```
+
+## Notes
+
+- The server is meant for your own machine or LAN. It has no authentication,
+  and the stream-URL feature makes the server open the URLs it is given. Put it
+  behind a reverse proxy with authentication before exposing it more widely.
+- Use footage and tracking data you have the rights to use.
+- The full image downloads RF-DETR weights during the build; if that fails,
+  they download the first time they are needed.
+
+## Licence
+
+MIT, see [LICENSE](LICENSE). RF-DETR is Apache-2.0; the NBA SportVU logs belong
+to their owners and are not included.

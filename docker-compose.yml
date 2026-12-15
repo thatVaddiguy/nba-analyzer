@@ -1,0 +1,13 @@
+services:
+  court-replay:
+    build:
+      context: .
+      # "full" includes the footage detector and the live overlay; "lite" is the
+      # viewer, demo games and importers only (much smaller, builds in a minute).
+      target: ${COURT_REPLAY_TARGET:-full}
+    image: court-replay:${COURT_REPLAY_TARGET:-full}
+    ports:
+      - "${COURT_REPLAY_PORT:-8000}:8000"
+    volumes:
+      - ./data:/data
+    restart: unless-stopped

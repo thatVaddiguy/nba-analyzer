@@ -1,0 +1,290 @@
+"""Live overlay sessions: frames arrive one at a time, results go straight back.
+
+A session holds a calibration (image->court homography from clicked
+landmarks), follows camera pans with optical flow, detects people and the
+ball, tracks them on the court, splits teams by shirt colour as evidence
+builds up, and keeps running stats.  Everything it measures can be saved as
+an ordinary clip for the replay viewer.
+"""
+
+from __future__ import annotations
+
+import threading
+import time
+from collections import defaultdict, deque
+
+import numpy as np
+import pandas as pd
+
+from .extract import homography
+from .extract.calibration import Keyframe
+from .extract.camera import MotionEstimator
+from .extract.court_model import RIMS
+from .extract.pipeline import _near_rim
+from .extract.teams import assign_teams, torso_colour
+from .extract.tracker import OnlineTracker
+from .stats import FTS_TO_MPH
+from .tracking import (
+    DEFAULT_TEAM_COLOURS, FRAME_COLUMNS, HALF_L, HALF_W, Clip, MatchMeta, PlayerMeta, TeamMeta,
+)
+
+RECORD_FPS = 10.0
+COURT_MARGIN_FT = 3.0
+
+
+class LiveSession:
+    def __init__(self, detector=None, detector_size: str = "nano"):
+        self._detector = detector
+        self.detector_size = detector_size
+        self.H: np.ndarray | None = None  # image -> court
+        self.rims: dict[str, tuple[float, float]] = {}
+        self.size: tuple[int, int] | None = None
+        self.motion = MotionEstimator()
+        self.tracker = OnlineTracker()
+        self.t0: float | None = None
+        self.history: dict[int, deque] = defaultdict(lambda: deque(maxlen=40))
+        self.distance: dict[int, float] = defaultdict(float)
+        self.colours: list[tuple] = []
+        self.roles: dict[int, str] = {}
+        self.team_colours: dict[str, str] = {}
+        self.owner: int | None = None
+        self.owner_since = 0
+        self.last_owner_team: str | None = None
+        self.last_owner: int | None = None
+        self.passes = {"home": 0, "away": 0}
+        self.turnovers = {"home": 0, "away": 0}
+        self.poss_time = {"home": 0.0, "away": 0.0}
+        self.records: list[tuple] = []
+        self.recording = False
+        self.frames = 0
+        self.last_t = None
+        self.proc_ms = deque(maxlen=30)
+        self.lock = threading.Lock()
+
+    # ------------------------------------------------------------ control
+    @property
+    def detector(self):
+        if self._detector is None:
+            from .extract.detect import RFDetrDetector
+
+            self._detector = RFDetrDetector(size=self.detector_size, batch=1)
+        return self._detector
+
+    def calibrate(self, points: dict, width: int, height: int) -> dict:
+        with self.lock:
+            return self._calibrate(points, width, height)
+
+    def _calibrate(self, points: dict, width: int, height: int) -> dict:
+        kf = Keyframe(0, {k: (float(v[0]), float(v[1])) for k, v in points.items()})
+        kf.fit()
+        if kf.H is None:
+            raise ValueError(kf.problem or "calibration failed")
+        self.H = kf.H
+        self.rims = kf.rims()
+        self.size = (width, height)
+        self.motion = MotionEstimator()
+        self.tracker.reset()
+        return {"ok": True, "error_ft": None if not np.isfinite(kf.error) else round(kf.error, 2)}
+
+    def reset_stats(self) -> None:
+        self.passes = {"home": 0, "away": 0}
+        self.turnovers = {"home": 0, "away": 0}
+        self.poss_time = {"home": 0.0, "away": 0.0}
+        self.distance.clear()
+
+    # ------------------------------------------------------------- frames
+    def process(self, image: np.ndarray, t: float | None = None) -> dict:
+        with self.lock:
+            return self._process(image, t)
+
+    def _process(self, image: np.ndarray, t: float | None = None) -> dict:
+        start = time.perf_counter()
+        now = time.monotonic() if t is None else t
+        if self.t0 is None:
+            self.t0 = now
+        t = now - self.t0
+        dt = 0.0 if self.last_t is None else max(0.0, t - self.last_t)
+        self.last_t = t
+        self.frames += 1
+        h, w = image.shape[:2]
+        if self.size and self.size != (w, h) and self.H is not None:
+            # The client changed its frame size: rescale the calibration.
+            sx, sy = self.size[0] / w, self.size[1] / h
+            S = np.diag([sx, sy, 1.0])
+            self.H = self.H @ S
+            self.rims = {k: (u / sx, v / sy) for k, (u, v) in self.rims.items()}
+            self.size = (w, h)
+            self.motion = MotionEstimator()
+        dets = self.detector.detect([(0, image)])
+        people = dets.loc[dets.cls == "person"]
+        boxes = people[["x1", "y1", "x2", "y2"]].to_numpy(float)
+        out = {"t": round(t, 3), "frame": self.frames, "calibrated": self.H is not None, "players": [], "ball": None}
+        if self.H is not None:
+            M = self.motion.step(image, boxes)
+            if M is None:
+                out["lost"] = True
+                self.motion = MotionEstimator()
+                self.motion.step(image, boxes)
+            else:
+                self.H = self.H @ np.linalg.inv(M)
+                self.H /= self.H[2, 2]
+                self.rims = {k: tuple(homography.apply(M, [v])[0]) for k, v in self.rims.items()}
+            out["H"] = np.round(self.H, 8).tolist()
+            out["rims"] = {k: [round(v[0], 1), round(v[1], 1)] for k, v in self.rims.items()}
+        players = []
+        if self.H is not None and len(boxes):
+            feet = homography.apply(self.H, np.c_[(boxes[:, 0] + boxes[:, 2]) / 2, boxes[:, 3]])
+            keep = (np.abs(feet[:, 0]) <= HALF_L + COURT_MARGIN_FT) & (np.abs(feet[:, 1]) <= HALF_W + COURT_MARGIN_FT)
+            boxes, feet = boxes[keep], feet[keep]
+            ids = self.tracker.update(t, feet)
+            for box, (x, y), tid in zip(boxes, feet, ids):
+                tid = int(tid)
+                hist = self.history[tid]
+                if hist and dt > 0:
+                    step = float(np.hypot(x - hist[-1][1], y - hist[-1][2]))
+                    if step / max(dt, 1e-3) < 32:
+                        self.distance[tid] += step
+                hist.append((t, float(x), float(y)))
+                col = torso_colour(image, box) if self.frames % 3 == 0 or tid not in self.roles else None
+                if col:
+                    self.colours.append((tid, *col))
+                players.append({"id": tid, "box": [round(float(v), 1) for v in box], "x": round(float(x), 2), "y": round(float(y), 2)})
+            if self.frames % 15 == 0 or (len(self.roles) < len(players) and self.frames % 5 == 0):
+                self._update_teams()
+        for p in players:
+            p["team"] = self.roles.get(p["id"], "unknown")
+            p["speed_mph"] = self._speed(p["id"])
+            p["dist_ft"] = round(self.distance.get(p["id"], 0.0))
+        # Ball.
+        ball = dets.loc[dets.cls == "ball"].sort_values("confidence", ascending=False).head(1)
+        if len(ball) and self.H is not None:
+            r = ball.iloc[0]
+            u, v = (r.x1 + r.x2) / 2, (r.y1 + r.y2) / 2
+            info = {"box": [round(float(r.x1), 1), round(float(r.y1), 1), round(float(r.x2), 1), round(float(r.y2), 1)]}
+            rim = _near_rim(u, v, self.H, self.rims)
+            holder = None
+            for p in players:
+                x1, y1, x2, y2 = p["box"]
+                pad = 0.15 * (x2 - x1)
+                if x1 - pad <= u <= x2 + pad and y1 <= v <= y2:
+                    if holder is None or abs((x1 + x2) / 2 - u) < abs((holder["box"][0] + holder["box"][2]) / 2 - u):
+                        holder = p
+            if rim:
+                info.update(x=round(rim[0], 2), y=round(rim[1], 2), z=round(rim[2], 1), at_rim=True)
+            elif holder:
+                info.update(x=holder["x"], y=holder["y"], holder=holder["id"])
+            out["ball"] = info
+            self._ownership(holder, dt, t)
+        else:
+            self._ownership(None, dt, t)
+        out["owner"] = self.owner
+        out["players"] = players
+        out["stats"] = self._stats(players)
+        out["team_colours"] = self.team_colours
+        if self.recording and self.H is not None:
+            self._record(t, players, out["ball"])
+        self.proc_ms.append((time.perf_counter() - start) * 1000)
+        out["proc_ms"] = round(float(np.mean(self.proc_ms)), 1)
+        return out
+
+    def _speed(self, tid: int) -> float | None:
+        hist = self.history.get(tid)
+        if not hist or len(hist) < 3:
+            return None
+        recent = [h for h in hist if hist[-1][0] - h[0] <= 0.6]
+        if len(recent) < 2 or recent[-1][0] - recent[0][0] < 0.15:
+            return None
+        d = np.hypot(recent[-1][1] - recent[0][1], recent[-1][2] - recent[0][2])
+        v = d / (recent[-1][0] - recent[0][0])
+        return round(float(v * FTS_TO_MPH), 1) if v < 32 else None
+
+    def _update_teams(self) -> None:
+        if len(self.colours) < 4:
+            return
+        col = pd.DataFrame(self.colours[-4000:], columns=["track_id", "L", "a", "b", "Lstd"])
+        roles, colours = assign_teams(col)
+        # Keep home/away labels stable as clusters update.
+        if self.team_colours and colours:
+            flipped = sum(1 for t, r in roles.items() if t in self.roles and r in ("home", "away") and self.roles[t] in ("home", "away") and r != self.roles[t])
+            same = sum(1 for t, r in roles.items() if t in self.roles and r in ("home", "away") and r == self.roles.get(t))
+            if flipped > same:
+                swap = {"home": "away", "away": "home"}
+                roles = {t: swap.get(r, r) for t, r in roles.items()}
+                colours = {swap[k]: v for k, v in colours.items()}
+        self.roles.update(roles)
+        self.team_colours.update(colours)
+
+    def _ownership(self, holder: dict | None, dt: float, t: float) -> None:
+        if holder is not None and self.roles.get(holder["id"]) in ("home", "away"):
+            new = holder["id"]
+            if new != self.owner:
+                self.owner_since = t
+                prev, prev_team = self.last_owner, self.last_owner_team
+                team = self.roles[new]
+                if prev is not None and prev != new:
+                    if prev_team == team:
+                        self.passes[team] += 1
+                    elif prev_team in ("home", "away"):
+                        self.turnovers[prev_team] += 1
+                self.owner = new
+                self.last_owner, self.last_owner_team = new, team
+        elif holder is None and self.owner is not None and t - self.owner_since > 0.3:
+            self.owner = None
+        if self.last_owner_team in self.poss_time:
+            self.poss_time[self.last_owner_team] += dt
+
+    def _stats(self, players: list[dict]) -> dict:
+        total = sum(self.poss_time.values())
+        spacing = {}
+        for team in ("home", "away"):
+            pts = np.array([[p["x"], p["y"]] for p in players if p["team"] == team])
+            if len(pts) >= 3:
+                from .stats import _hull_area
+
+                spacing[team] = round(_hull_area(pts))
+        leaders = sorted(({"id": p["id"], "team": p["team"], "speed": p["speed_mph"]} for p in players if p["speed_mph"]), key=lambda r: -r["speed"])[:3]
+        return {
+            "possession": {k: round(v / total, 3) if total else None for k, v in self.poss_time.items()},
+            "passes": dict(self.passes),
+            "turnovers": dict(self.turnovers),
+            "spacing": spacing,
+            "fastest": leaders,
+            "on_court": {team: sum(p["team"] == team for p in players) for team in ("home", "away")},
+        }
+
+    # ---------------------------------------------------------- recording
+    def _record(self, t: float, players: list[dict], ball: dict | None) -> None:
+        f = int(round(t * RECORD_FPS))
+        if self.records and self.records[-1][0] == f:
+            return
+        for p in players:
+            self.records.append((f, p["id"], p["x"], p["y"], np.nan))
+        if ball and "x" in ball:
+            self.records.append((f, 0, ball["x"], ball["y"], ball.get("z", np.nan)))
+
+    def to_clip(self, title: str = "Live session") -> Clip:
+        if not self.records:
+            raise ValueError("nothing recorded yet")
+        df = pd.DataFrame(self.records, columns=["frame", "track_id", "x", "y", "z"]).drop_duplicates(["frame", "track_id"])
+        df["frame"] -= df.frame.min()
+        df["role"] = df.track_id.map(lambda t: "ball" if t == 0 else self.roles.get(t, "unknown"))
+        df["t"] = df.frame / RECORD_FPS
+        df["observed"] = True
+        df["confidence"] = 1.0
+        n = int(df.frame.max()) + 1
+        frames = set(df.frame)
+        clock = pd.DataFrame({"frame": range(n), "period": 1, "game_clock": np.nan, "shot_clock": np.nan,
+                              "cut": [f == 0 or (f not in frames) or (f - 1 not in frames) for f in range(n)]})
+        meta = MatchMeta(
+            fps=RECORD_FPS,
+            home=TeamMeta("Home", self.team_colours.get("home", DEFAULT_TEAM_COLOURS["home"])),
+            away=TeamMeta("Away", self.team_colours.get("away", DEFAULT_TEAM_COLOURS["away"])),
+            source="Live overlay session",
+            n_frames=n,
+            title=title,
+            players=[PlayerMeta(int(t), r) for t, r in self.roles.items() if r in ("home", "away", "referee")],
+        )
+        return Clip(meta, df[FRAME_COLUMNS], clock)
+
+
+RIM_NAMES = sorted(RIMS)

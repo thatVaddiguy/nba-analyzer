@@ -1,0 +1,75 @@
+# Live overlay protocol
+
+The live page talks to `ws://<host>/ws/live`. If the server has no detector
+(the lite image), it sends one `{"type": "error"}` message and closes.
+
+## Client → server
+
+**Binary message**: one JPEG frame. The browser sends frames 960 px wide and
+waits for the result before sending the next one (stop-and-wait), so a slow
+detector drops frames rather than queueing them. Binary frames are ignored
+while the server is reading a stream itself.
+
+**Text messages** (JSON):
+
+| `type` | Fields | Effect |
+| --- | --- | --- |
+| `calibrate` | `points: {landmark: [u, v]}`, `width`, `height` | fit the court homography in the pixel space of a `width`×`height` frame; resets camera motion and the tracker |
+| `record` | `on: bool` | start or stop keeping tracking (10 Hz) for a clip |
+| `reset` | | zero the running stats |
+| `save` | `title` | write the recording as a clip; replies `{"type": "saved", "id"}` |
+| `stream` | `url`, `every` | the server reads `rtsp`/`rtmp`/`http(s)`/`udp`/`srt` itself, processing every `every`-th frame |
+| `stop_stream` | | stop reading the stream |
+
+Landmark names are the keys of `LANDMARKS` in
+`src/court_replay/extract/court_model.py`, e.g. `left_far_corner`,
+`right_ft_near`, `far_midcourt` or `left_rim` (rims are 10 ft up and are used
+only to find shots). At least four floor points are needed, and they must not
+all lie on one line.
+
+## Server → client
+
+| `type` | Payload |
+| --- | --- |
+| `result` | one per processed frame, see below |
+| `calibrated` | `ok`, `error_ft` (leave-one-out error; null with fewer than 5 points) |
+| `recording`, `reset`, `saved`, `ended` | acknowledgements |
+| `error` | `detail` |
+
+In stream mode, each `result` comes right after a binary message holding the
+JPEG it refers to, so the browser can draw the overlay on exactly that frame.
+
+### result
+
+```json
+{
+  "type": "result", "t": 12.4, "frame": 310, "calibrated": true,
+  "H": [[...], [...], [...]],
+  "rims": {"left_rim": [u, v]},
+  "players": [{"id": 4, "box": [x1, y1, x2, y2], "x": -12.1, "y": 3.4,
+               "team": "home", "speed_mph": 9.2, "dist_ft": 140}],
+  "ball": {"box": [x1, y1, x2, y2], "x": 1.0, "y": 2.0, "holder": 4},
+  "owner": 4,
+  "stats": {"possession": {"home": 0.55, "away": 0.45},
+            "passes": {"home": 12, "away": 9}, "turnovers": {"home": 1, "away": 2},
+            "spacing": {"home": 410, "away": 380},
+            "fastest": [{"id": 6, "team": "away", "speed": 14.2}],
+            "on_court": {"home": 5, "away": 5}},
+  "team_colours": {"home": "#E8E4E3", "away": "#D93B26"},
+  "proc_ms": 41.2
+}
+```
+
+- `H` maps court feet to image pixels for this frame, following the camera.
+- `rims` gives the image position of each rim landmark you clicked.
+- `ball` may also carry `z` and `at_rim: true` near a rim; it is `null` when
+  the ball is not found.
+- `spacing` is the area of each team's convex hull, in square feet.
+  `fastest` lists the top three current speeds, in mph.
+- `lost: true` appears when camera tracking failed: recalibrate.
+
+
+Team labels come from shirt-colour clustering. They settle after a few seconds
+and are kept stable between updates (clusters are matched to the previous
+labels). Pixel coordinates are in the frame that was sent. If the frame size
+changes, the calibration is rescaled.
