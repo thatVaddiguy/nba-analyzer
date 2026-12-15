@@ -4,6 +4,7 @@ import { openCalibrate } from './calibrate.js';
 import { openLive } from './live.js';
 import { openReplay } from './replay.js';
 import { api, el, fmtTime, modal, toast } from './util.js';
+import { videoPanel } from './videos.js';
 
 const root = document.getElementById('app');
 let cleanup = () => {};
@@ -13,9 +14,10 @@ async function route() {
   cleanup = () => {};
   document.querySelectorAll('.modal-wrap').forEach((m) => (m.close ? m.close() : m.remove()));
   const hash = location.hash.replace(/^#\/?/, '');
-  const [page, id] = hash.split('/');
+  const [page, id, extra] = hash.split('/');
   if (page === 'clip' && id) cleanup = (await openReplay(root, decodeURIComponent(id))) || (() => {});
-  else if (page === 'live') cleanup = (await openLive(root)) || (() => {});
+  // #/live, #/live/video/<stored video id>, #/live/youtube/<encoded link>
+  else if (page === 'live') cleanup = (await openLive(root, id && extra ? { kind: id, value: decodeURIComponent(extra) } : null)) || (() => {});
   else if (page === 'calibrate' && id) cleanup = (await openCalibrate(root, decodeURIComponent(id))) || (() => {});
   else await library();
 }
@@ -24,9 +26,9 @@ route();
 
 async function library() {
   root.replaceChildren(el('div', { class: 'loading' }, el('div', { class: 'spinner' }), 'Loading…'));
-  let clips = []; let videos = []; let caps = { extract: false };
+  let clips = []; let caps = { extract: false };
   try {
-    [clips, videos, caps] = await Promise.all([api('/api/clips'), api('/api/videos'), api('/api/capabilities')]);
+    [clips, caps] = await Promise.all([api('/api/clips'), api('/api/capabilities')]);
   } catch (err) {
     toast(err.message, 'error');
   }
@@ -54,13 +56,11 @@ async function library() {
         },
       }, '🗑')));
   }
-  const footage = videos.length ? el('section', { class: 'section' },
-    el('h2', {}, 'Footage in progress'),
-    el('div', { class: 'video-list' }, videos.map((v) => el('a', { class: 'video-item', href: `#/calibrate/${encodeURIComponent(v.id)}` },
-      el('img', { src: `/api/videos/${encodeURIComponent(v.id)}/frame/0.jpg`, alt: '' }),
-      el('div', {}, el('b', {}, v.filename || v.id), el('small', {}, `${v.width}×${v.height} · ${v.fps.toFixed(2)} fps · ${fmtTime(v.duration)}`)))))) : null;
+  const panel = videoPanel(caps);
+  cleanup();
+  cleanup = panel.destroy;
 
-  root.replaceChildren(el('div', { class: 'library' },
+  root.replaceChildren(el('div', { class: 'library with-panel' }, el('div', { class: 'lib-main' },
     el('header', { class: 'hero' },
       el('div', {},
         el('h1', {}, el('span', { class: 'logo' }, '◉'), ' court-replay'),
@@ -69,11 +69,12 @@ async function library() {
         el('button', { class: 'btn primary', onclick: demoDialog }, '✦ Demo scrimmage'),
         el('button', { class: 'btn', onclick: sportvuDialog }, '⇪ SportVU log'),
         el('button', { class: 'btn', onclick: csvDialog }, '⇪ CSV tracking'),
+        el('button', { class: 'btn', onclick: () => { const i = document.querySelector('.vp-input'); if (i) { i.focus(); i.scrollIntoView({ block: 'center' }); } }, title: 'Download a YouTube video to analyse' }, '▶ YouTube link'),
         el('button', { class: 'btn', onclick: () => footageDialog(caps) }, '🎥 Broadcast footage'),
         el('a', { class: 'btn live-btn', href: '#/live', title: 'Overlay tracking and stats on a live camera, screen share or stream' }, '● Live overlay'))),
     el('section', { class: 'section' }, el('h2', {}, 'Clips'), grid),
-    footage,
-    el('footer', { class: 'foot' }, 'Statistics come from tracking heuristics, not official play-by-play. Bring your own data and footage; you are responsible for its rights.')));
+    el('footer', { class: 'foot' }, 'Statistics come from tracking heuristics, not official play-by-play. Bring your own data and footage; you are responsible for its rights.')),
+  panel.node));
 }
 
 function miniCourt(c) {

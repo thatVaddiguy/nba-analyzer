@@ -4,19 +4,20 @@
 import { applyH, fitHomography, inv3 } from './calibrate.js';
 import { courtLines } from './court.js';
 import { convexHull, pointSegmentDistance } from './model.js';
-import { api, el, rgba, toast } from './util.js';
+import { api, el, modal, rgba, toast } from './util.js';
+import { fmtBytes, startDownload, waitForJob, YT_RE } from './videos.js';
 
 const PROC_W = 960; // frames are sent at this width; calibration uses the same pixels
 const GREY = '#9aa4b1';
 
-export async function openLive(root) {
+export async function openLive(root, start = null) {
   const landmarks = await api('/api/landmarks').catch(() => []);
   const caps = await api('/api/capabilities').catch(() => ({ extract: false }));
   const LM = new Map(landmarks.map((l) => [l.name, l]));
   const S = {
     source: null, ws: null, waiting: false, result: null, sentAt: 0, latency: 0, fpsTimes: [],
     procW: PROC_W, procH: 540, calibrating: false, calPoints: {}, calActive: landmarks[0]?.name, calImage: null,
-    recording: false, selected: null, serverStream: false, streamBitmap: null,
+    recording: false, selected: null, serverStream: false, streamBitmap: null, bitmapP: Promise.resolve(), notice: '', onPaused: null,
     show: { boxes: true, labels: 'speed', lines: true, rings: true, lanes: false, trails: true, radar: true, hull: false },
     trails: new Map(),
   };
@@ -50,8 +51,10 @@ export async function openLive(root) {
     ws.onmessage = async (ev) => {
       if (typeof ev.data !== 'string') {
         // Server-side stream: the frame arrives before its result.
-        S.streamBitmap = await createImageBitmap(new Blob([ev.data], { type: 'image/jpeg' }));
-        S.procW = S.streamBitmap.width; S.procH = S.streamBitmap.height;
+        const blob = new Blob([ev.data], { type: 'image/jpeg' });
+        S.bitmapP = S.bitmapP.then(() => createImageBitmap(blob)).then((bm) => {
+          S.streamBitmap = bm; S.procW = bm.width; S.procH = bm.height; S.notice = '';
+        }).catch(() => {});
         return;
       }
       const msg = JSON.parse(ev.data);
@@ -65,8 +68,16 @@ export async function openLive(root) {
         updateTrails(msg);
         renderSide();
       } else if (msg.type === 'error') {
-        toast(msg.detail, 'error', 7000);
-        S.waiting = false;
+        toast(msg.detail, 'error', 9000);
+        S.waiting = false; S.notice = '';
+      } else if (msg.type === 'status') {
+        S.notice = msg.detail;
+      } else if (msg.type === 'stream_info') {
+        if (S.source) S.source.label = msg.title.length > 40 ? `${msg.title.slice(0, 38)}…` : msg.title;
+        S.notice = msg.is_live ? 'Connecting to the live stream…' : 'Starting playback…';
+        renderControls();
+      } else if (msg.type === 'paused') {
+        S.bitmapP.then(() => { const f = S.onPaused; S.onPaused = null; if (f) f(); });
       } else if (msg.type === 'calibrated') {
         toast(`Calibrated${msg.error_ft !== null ? ` (±${msg.error_ft} ft)` : ''}. Tracking on.`, 'ok');
       } else if (msg.type === 'saved') {
@@ -121,19 +132,62 @@ export async function openLive(root) {
     };
     input.click();
   }
-  function streamUrl() {
-    const url = prompt('Stream URL read by the server (rtsp://, rtmp://, http(s)://… e.g. an IP camera or HLS feed):', 'rtsp://');
-    if (!url) return;
+  function serverStream(payload, label) {
     stopSource();
     S.serverStream = true;
+    S.notice = 'Opening…';
     video.srcObject = null; video.removeAttribute('src');
-    send({ type: 'stream', url, every: 1 });
-    S.source = { label: url, stop: () => send({ type: 'stop_stream' }) };
-    renderControls();
+    send({ type: 'stream', every: 1, ...payload });
+    S.source = { label, stop: () => send({ type: 'stop_stream' }) };
+    renderControls(); renderSide();
+  }
+  function streamUrl() {
+    const url = prompt('Stream URL read by the server: a YouTube link, or rtsp://, rtmp://, http(s):// (HLS), udp://, srt://', 'rtsp://');
+    if (!url) return;
+    serverStream({ url }, YT_RE.test(url) ? 'YouTube' : url);
+  }
+  function playStored(id, label = 'stored video') {
+    serverStream({ video_id: id }, label);
+  }
+  async function storedDialog() {
+    let videos = [];
+    try { videos = await api('/api/videos'); } catch (err) { toast(err.message, 'error'); return; }
+    const close = modal('Play a stored video', videos.length ? el('div', { class: 'vp-list' }, videos.map((v) => el('div', { class: 'vp-item' },
+      el('a', { class: 'vp-thumb', href: '#', onclick: (e) => { e.preventDefault(); close(); playStored(v.id, v.filename); } },
+        el('img', { src: `/api/videos/${encodeURIComponent(v.id)}/frame/0.jpg`, alt: '' })),
+      el('div', { class: 'vp-info' }, el('div', { class: 'vp-title' }, v.filename || v.id),
+        el('small', {}, `${v.source === 'youtube' ? 'YouTube' : 'Upload'} · ${v.height}p · ${fmtBytes(v.size_bytes)}`),
+        el('div', { class: 'vp-actions' }, el('button', { class: 'btn small primary', onclick: () => { close(); playStored(v.id, v.filename); } }, '▶ Play with overlay'))))))
+      : el('p', { class: 'note' }, 'No stored videos yet. Paste a YouTube link with “▶ YouTube”, or upload footage from the library.'));
+  }
+  function youtubeDialog(initial = '') {
+    const input = el('input', { type: 'url', class: 'vp-input', placeholder: 'https://www.youtube.com/watch?v=…', value: initial });
+    const ok = () => { const u = input.value.trim(); if (YT_RE.test(u)) return u; toast('Paste a YouTube video link', 'error'); return null; };
+    const close = modal('YouTube link', el('div', {},
+      input,
+      el('p', { class: 'note' }, 'Download & keep saves the video on this server (listed under Videos in the library, delete it there any time) and plays it with the overlay. Stream plays it without saving, which is the only option for a live broadcast. Only use footage you have the rights to.')),
+    [el('button', { class: 'btn ghost', onclick: () => { const u = ok(); if (u) { close(); serverStream({ url: u }, 'YouTube'); } } }, 'Stream without saving'),
+      el('button', { class: 'btn primary', onclick: () => { const u = ok(); if (u) { close(); downloadThenPlay(u); } } }, '⤓ Download & keep')]);
+    setTimeout(() => input.focus(), 0);
+  }
+  async function downloadThenPlay(url) {
+    stopSource();
+    S.notice = 'Looking up the video…';
+    S.source = { label: 'downloading…', stop: () => { S.notice = ''; } };
+    renderControls(); renderSide();
+    try {
+      const job = await startDownload(url);
+      const done = await waitForJob(job.id, (j) => { if (alive && S.source?.label === 'downloading…') S.notice = `${j.message}${j.progress ? ` (${Math.round(j.progress * 100)}%)` : ''}`; });
+      if (!alive || S.source?.label !== 'downloading…') return;
+      if (done.state === 'error') { S.notice = ''; S.source = null; renderControls(); toast(done.message, 'error', 10000); return; }
+      playStored(done.video_id, done.title || 'YouTube');
+    } catch (err) {
+      S.notice = ''; S.source = null; renderControls(); toast(err.message, 'error', 8000);
+    }
   }
   function stopSource() {
     if (S.source) S.source.stop();
-    S.source = null; S.streamBitmap = null; S.result = null;
+    S.source = null; S.streamBitmap = null; S.result = null; S.notice = ''; S.onPaused = null; S.paused = false;
   }
 
   // ------------------------------------------------------------ frame loop
@@ -177,7 +231,7 @@ export async function openLive(root) {
     if (S.calibrating) drawCalibration(s, ox, oy);
     else if (S.result) drawOverlay(s, ox, oy);
     drawRadar();
-    banner.textContent = !S.source ? 'Pick a source below to start.' : S.calibrating ? 'Calibrating: pick a landmark on the right, click it in the picture. 4+ points, spread out.' :
+    banner.textContent = S.notice && !S.calibrating ? S.notice : !S.source ? 'Pick a source below to start.' : S.calibrating ? 'Calibrating: pick a landmark on the right, click it in the picture. 4+ points, spread out.' :
       S.result && !S.result.calibrated ? 'Detecting. Press “Calibrate” to map the picture onto the court and turn on tracking and stats.' : '';
     banner.classList.toggle('hidden', !banner.textContent);
     requestAnimationFrame(frame);
@@ -339,8 +393,15 @@ export async function openLive(root) {
   function startCalibration() {
     if (!S.source) { toast('Start a source first', 'error'); return; }
     const c = document.createElement('canvas');
-    if (S.serverStream) {
+    if (S.serverStream && !S.paused) {
       if (!S.streamBitmap) { toast('Waiting for the first frame', 'error'); return; }
+      // Pause the server so the frame we calibrate on is the one it tracks from.
+      S.paused = true;
+      S.onPaused = () => startCalibration();
+      send({ type: 'pause' });
+      return;
+    }
+    if (S.serverStream) {
       c.width = S.procW; c.height = S.procH;
       c.getContext('2d').drawImage(S.streamBitmap, 0, 0);
     } else {
@@ -420,6 +481,7 @@ export async function openLive(root) {
   function applyCalibration() {
     if (!calFit()) { toast('Place at least 4 floor landmarks first', 'error'); return; }
     send({ type: 'calibrate', points: S.calPoints, width: S.calSize[0], height: S.calSize[1] });
+    if (S.serverStream) { S.paused = false; send({ type: 'resume' }); }
     // Anchor the server's camera-motion tracking on the exact frozen frame
     // (server-side streams anchor on their next frame instead).
     if (!S.serverStream) {
@@ -443,12 +505,14 @@ export async function openLive(root) {
         el('button', { class: 'btn', onclick: camera }, '📷 Camera'),
         el('button', { class: 'btn', onclick: screen, title: 'Share a browser tab or window playing a live game' }, '🖥 Screen / tab'),
         el('button', { class: 'btn', onclick: file }, '🎞 Video file'),
+        el('button', { class: 'btn', onclick: () => youtubeDialog(), title: 'Download a YouTube video (or stream it) and overlay it' }, '▶ YouTube'),
+        el('button', { class: 'btn', onclick: storedDialog, title: 'Videos stored on the server (YouTube downloads and uploads)' }, '▤ Stored video'),
         el('button', { class: 'btn', onclick: streamUrl, title: 'RTSP / RTMP / HLS / HTTP stream read by the server' }, '🔗 Stream URL'),
         S.source ? el('button', { class: 'btn ghost', onclick: () => { stopSource(); renderControls(); } }, `■ Stop (${S.source.label})`) : null,
         el('span', { class: 'sep' }),
         S.calibrating ? el('button', { class: 'btn primary', onclick: applyCalibration }, '✓ Apply calibration') :
           el('button', { class: 'btn primary', onclick: startCalibration, disabled: !S.source }, '⌖ Calibrate'),
-        S.calibrating ? el('button', { class: 'btn ghost', onclick: () => { S.calibrating = false; renderControls(); renderSide(); } }, 'Cancel') : null,
+        S.calibrating ? el('button', { class: 'btn ghost', onclick: () => { S.calibrating = false; if (S.serverStream && S.paused) { S.paused = false; send({ type: 'resume' }); } renderControls(); renderSide(); } }, 'Cancel') : null,
         el('button', { class: `btn ${S.recording ? 'recording' : ''}`, disabled: !S.source, onclick: () => send({ type: 'record', on: !S.recording }), title: 'Record tracking for the replay viewer' }, S.recording ? '■ Recording' : '● Record'),
         el('button', { class: 'btn', onclick: () => send({ type: 'save', title: `Live ${new Date().toLocaleString()}` }), title: 'Save what was recorded as a clip' }, '💾 Save clip'),
         el('button', { class: 'btn ghost', onclick: () => send({ type: 'reset' }) }, '↺ Reset stats')),
@@ -479,7 +543,7 @@ export async function openLive(root) {
       el('div', {}, el('b', {}, S.serverStream ? '–' : S.latency ? `${Math.round(S.latency)}` : '–'), el('small', {}, 'ms round trip'))));
     if (caps.live === false) body.append(el('div', { class: 'warn' }, `${caps.extract_detail} Live overlay needs the detector (the default "full" Docker image has it).`));
     if (!r) {
-      body.append(el('p', { class: 'note' }, 'Sources: your camera, a shared screen or browser tab (for example a live game playing in another tab), a local video file played in real time, or a stream URL (RTSP/RTMP/HLS) the server reads directly. Then calibrate once on a wide shot.'));
+      body.append(el('p', { class: 'note' }, 'Sources: your camera, a shared screen or browser tab (for example a live game playing in another tab), a local video file played in real time, a YouTube link (downloaded and kept, or streamed), a video stored on the server, or a stream URL (RTSP/RTMP/HLS) the server reads directly. Then calibrate once on a wide shot.'));
       side.replaceChildren(body);
       return;
     }
@@ -515,5 +579,8 @@ export async function openLive(root) {
   renderControls();
   origRender();
   requestAnimationFrame(frame);
+  if (start?.kind === 'video') {
+    api(`/api/videos/${encodeURIComponent(start.value)}`).then((v) => playStored(v.id, v.filename || v.id)).catch((err) => toast(err.message, 'error'));
+  } else if (start?.kind === 'youtube') youtubeDialog(start.value);
   return () => { alive = false; stopSource(); if (S.ws) S.ws.close(); };
 }

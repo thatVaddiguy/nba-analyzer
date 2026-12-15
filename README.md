@@ -108,12 +108,38 @@ Press `?` in the viewer for the full list of shortcuts:
    - places the ball on the ground under its holder, at the rim, or
      interpolated, and marks each point as observed or estimated.
 
+### YouTube links
+Paste a YouTube link into the **Videos** panel on the library page. The server
+downloads the video (picture only, up to 720p) and keeps it in `data/videos`
+until you delete it with 🗑. Clips you extracted from it are kept. Each stored
+video has two actions:
+
+- **● Overlay**: plays it in real time with the tracking overlay and live stats.
+  When you press Calibrate, playback pauses on that frame, so the landmarks you
+  click line up exactly.
+- **⌖ Full replay**: calibrate and extract it into a replay with a box score,
+  shot chart and the rest.
+
+On the Live page, **▶ YouTube** can also stream a link without saving it, which
+is the only option for a live broadcast. Uploaded files are listed in the same
+panel.
+
+YouTube sometimes asks servers to "sign in to confirm you're not a bot",
+especially cloud machines; a home connection usually works. If it happens,
+export your browser's YouTube cookies to `data/cookies.txt` (Netscape format)
+and set `COURT_REPLAY_YTDLP_COOKIES=/data/cookies.txt`. Videos longer than 240
+minutes are refused; change the limit with `COURT_REPLAY_YOUTUBE_MAX_MINUTES`.
+Downloading is against YouTube's terms unless you own the video or have
+permission, so use footage you have the rights to.
+
 ### Live overlay on real-time footage
 Open **● Live overlay** and choose a source:
 
 - **Camera**: a webcam or capture card (a broadcast feed through HDMI).
 - **Screen / tab**: share a browser tab or window that shows a game stream.
 - **Video file**: played in real time, as if live.
+- **YouTube** / **Stored video**: a YouTube link (downloaded and kept, or
+  streamed) or a video already stored on the server, played in real time.
 - **Stream URL**: the server reads `rtsp://`, `rtmp://`, `http(s)://` (HLS),
   `udp://` or `srt://` itself.
 
@@ -179,6 +205,7 @@ src/court_replay/
   synthetic.py     5-on-5 simulator for the demo game and tests
   importers.py     SportVU and CSV
   live.py          real-time session: tracking, team split, running stats
+  youtube.py       YouTube links through yt-dlp: resolve a stream, or download and keep
   server.py        FastAPI: REST API, jobs, WebSocket /ws/live, static web app
   extract/         calibration, homography, camera motion, detector, tracker, teams, pipeline
   web/             vanilla JS + Canvas viewer (no build step)
@@ -221,7 +248,8 @@ plan in [docs/roadmap](docs/roadmap/README.md).
 ## Notes
 
 - The server is meant for your own machine or LAN. It has no authentication,
-  and the stream-URL feature makes the server open the URLs it is given. Put it
+  and the stream-URL and YouTube features make the server open the URLs it is
+  given. Put it
   behind a reverse proxy with authentication before exposing it more widely.
 - Use footage and tracking data you have the rights to use.
 - The full image downloads RF-DETR weights during the build; if that fails,

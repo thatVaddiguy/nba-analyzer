@@ -19,6 +19,10 @@ dependencies = [
     "py7zr>=0.21",
     "opencv-python-headless>=4.9",
     "scipy>=1.11",
+    # YouTube links: yt-dlp (Unlicense) needs a JavaScript runtime for YouTube;
+    # the deno wheel ships one.
+    "yt-dlp[default]>=2025.11",
+    "deno>=2.4",
 ]
 
 [project.optional-dependencies]

@@ -18,7 +18,9 @@ while the server is reading a stream itself.
 | `record` | `on: bool` | start or stop keeping tracking (10 Hz) for a clip |
 | `reset` | | zero the running stats |
 | `save` | `title` | write the recording as a clip; replies `{"type": "saved", "id"}` |
-| `stream` | `url`, `every` | the server reads `rtsp`/`rtmp`/`http(s)`/`udp`/`srt` itself, processing every `every`-th frame |
+| `stream` | `url` or `video_id`, `every` | the server reads the source itself, in real time (it drops frames when it falls behind), processing every `every`-th frame. `url` is a YouTube link or an `rtsp`/`rtmp`/`http(s)`/`udp`/`srt` URL; `video_id` is a stored video |
+| `pause` | | pause a server-read stream; the server re-sends the frame it stopped on, then `paused` |
+| `resume` | | resume; after a `calibrate`, the frame it paused on is processed again first, as the anchor for camera tracking |
 | `stop_stream` | | stop reading the stream |
 
 Landmark names are the keys of `LANDMARKS` in
@@ -33,7 +35,9 @@ all lie on one line.
 | --- | --- |
 | `result` | one per processed frame, see below |
 | `calibrated` | `ok`, `error_ft` (leave-one-out error; null with fewer than 5 points) |
-| `recording`, `reset`, `saved`, `ended` | acknowledgements |
+| `recording`, `reset`, `saved`, `ended`, `paused` | acknowledgements |
+| `status` | `detail`: progress text, e.g. while a YouTube link is looked up |
+| `stream_info` | `title`, `is_live`, `source` (`youtube` or `local`) for a server-read stream |
 | `error` | `detail` |
 
 In stream mode, each `result` comes right after a binary message holding the
@@ -73,3 +77,12 @@ Team labels come from shirt-colour clustering. They settle after a few seconds
 and are kept stable between updates (clusters are matched to the previous
 labels). Pixel coordinates are in the frame that was sent. If the frame size
 changes, the calibration is rescaled.
+
+## Stored videos
+
+| Method | Path | |
+| --- | --- | --- |
+| `POST` | `/api/videos/youtube` `{"url"}` | start a download; returns a job (`kind: "youtube"`) |
+| `GET` | `/api/jobs?kind=youtube&active=true` | downloads in progress or just finished; a finished job has `video_id` |
+| `GET` | `/api/videos` | stored videos, newest first, with `size_bytes`, `source`, `source_url`, `calibrated` |
+| `DELETE` | `/api/videos/{id}` | remove a stored video (extracted clips keep their own copy) |

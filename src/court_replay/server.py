@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 import shutil
@@ -13,14 +14,13 @@ from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import numpy as np
-import asyncio
 
 from fastapi import Body, FastAPI, File, Form, HTTPException, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.middleware.gzip import GZipMiddleware
 from fastapi.responses import FileResponse, JSONResponse, Response
 from fastapi.staticfiles import StaticFiles
 
-from . import __version__
+from . import __version__, youtube
 from .importers import import_csv, import_sportvu
 from .stats import analyse
 from .synthetic import synthetic_clip
@@ -32,6 +32,7 @@ _cache: dict[str, tuple[float, dict, bytes]] = {}
 _cache_lock = threading.Lock()
 _jobs: dict[str, dict] = {}
 _executor = ThreadPoolExecutor(max_workers=1)
+_downloads = ThreadPoolExecutor(max_workers=2)
 # Tests (or custom deployments) can swap in another detector factory for live mode.
 LIVE_DETECTOR_FACTORY = None
 
@@ -179,7 +180,9 @@ def create_app() -> FastAPI:
         except ImportError:
             video = False
         live = ok or LIVE_DETECTOR_FACTORY is not None
-        return {"extract": ok, "extract_detail": why, "live": live, "video": video, "version": __version__}
+        yt_ok, yt_why = youtube.available()
+        return {"extract": ok, "extract_detail": why, "live": live, "video": video,
+                "youtube": yt_ok, "youtube_detail": yt_why, "version": __version__}
 
     @app.get("/api/clips")
     def list_clips():
@@ -350,6 +353,47 @@ def create_app() -> FastAPI:
         (folder / "info.json").write_text(json.dumps(info))
         return info
 
+    @app.post("/api/videos/youtube")
+    def import_youtube(body: dict = Body(...)):
+        """Download a YouTube video in the background; the job ends with a video_id."""
+        url = str(body.get("url") or "").strip()
+        if not youtube.is_youtube_url(url):
+            raise HTTPException(400, "That doesn't look like a YouTube video link.")
+        ok, why = youtube.available()
+        if not ok:
+            raise HTTPException(409, why)
+        job_id = uuid.uuid4().hex[:10]
+        job = {"id": job_id, "kind": "youtube", "state": "queued", "progress": 0.0,
+               "message": "Looking up the video", "video_id": None, "url": url, "title": None,
+               "started": time.time()}
+        _jobs[job_id] = job
+
+        def run():
+            from .extract.video import probe
+
+            job["state"] = "running"
+            vid = _new_id("youtube")
+            folder = videos_root() / vid
+
+            def progress(fraction: float, message: str):
+                job["progress"], job["message"] = round(float(fraction), 3), message
+
+            try:
+                got = youtube.download(url, folder, progress)
+                info = probe(got["path"])
+                info.update({"id": vid, "filename": got["title"], "file": got["path"].name,
+                             "source_url": got["webpage_url"], "source": "youtube"})
+                (folder / "info.json").write_text(json.dumps(info))
+                job.update(state="done", progress=1.0, message="Downloaded", video_id=vid, title=got["title"])
+            except Exception as exc:  # noqa: BLE001
+                shutil.rmtree(folder, ignore_errors=True)
+                if not isinstance(exc, youtube.YouTubeError):
+                    traceback.print_exc()
+                job.update(state="error", message=str(exc) or type(exc).__name__)
+
+        _downloads.submit(run)
+        return job
+
     def _video(vid: str) -> tuple[Path, dict]:
         folder = videos_root() / _safe(vid)
         if not (folder / "info.json").exists():
@@ -361,8 +405,23 @@ def create_app() -> FastAPI:
         out = []
         for f in videos_root().iterdir():
             if (f / "info.json").exists():
-                out.append(json.loads((f / "info.json").read_text()))
-        return out
+                info = json.loads((f / "info.json").read_text())
+                path = f / info.get("file", "")
+                info["size_bytes"] = path.stat().st_size if path.is_file() else 0
+                info["added"] = (f / "info.json").stat().st_mtime
+                info["calibrated"] = (f / "calibration.json").exists()
+                out.append(info)
+        return sorted(out, key=lambda v: -v["added"])
+
+    @app.delete("/api/videos/{vid}")
+    def delete_video(vid: str):
+        """Remove a stored video. Clips extracted from it keep their own copy."""
+        folder, _ = _video(vid)
+        from .extract.video import forget
+
+        forget(folder)
+        shutil.rmtree(folder)
+        return {"deleted": vid}
 
     @app.get("/api/videos/{vid}")
     def get_video(vid: str):
@@ -408,7 +467,7 @@ def create_app() -> FastAPI:
         if not (folder / "calibration.json").exists():
             raise HTTPException(400, "calibrate the video first")
         job_id = uuid.uuid4().hex[:10]
-        job = {"id": job_id, "state": "queued", "progress": 0.0, "message": "Queued", "clip_id": None,
+        job = {"id": job_id, "kind": "extract", "state": "queued", "progress": 0.0, "message": "Queued", "clip_id": None,
                "started": time.time()}
         _jobs[job_id] = job
 
@@ -441,6 +500,12 @@ def create_app() -> FastAPI:
         _executor.submit(run)
         return job
 
+    @app.get("/api/jobs")
+    def list_jobs(kind: str | None = None, active: bool = False):
+        jobs = [j for j in _jobs.values() if (kind is None or j.get("kind") == kind)
+                and (not active or j["state"] in ("queued", "running") or time.time() - j["started"] < 30)]
+        return sorted(jobs, key=lambda j: -j["started"])
+
     @app.get("/api/jobs/{job_id}")
     def get_job(job_id: str):
         job = _jobs.get(job_id)
@@ -465,19 +530,74 @@ def create_app() -> FastAPI:
         session = LiveSession(detector=LIVE_DETECTOR_FACTORY() if LIVE_DETECTOR_FACTORY else None)
         stream_task: asyncio.Task | None = None
         send_lock = asyncio.Lock()
+        # Server-read streams pause while the user calibrates on a frozen frame,
+        # then re-anchor camera tracking on exactly that frame.
+        running = asyncio.Event()
+        running.set()
+        anchor = {"pending": False}
 
         async def send_json(data):
             async with send_lock:
                 await ws.send_json(data)
 
-        async def run_stream(url: str, every: int):
+        async def run_stream(url: str, every: int, title: str | None = None):
+            if title:
+                await send_json({"type": "stream_info", "title": title, "is_live": False, "source": "local"})
+            if youtube.is_youtube_url(url):
+                await send_json({"type": "status", "detail": "Looking up the YouTube video…"})
+                try:
+                    meta = await asyncio.to_thread(youtube.resolve_stream, url)
+                except youtube.YouTubeError as exc:
+                    await send_json({"type": "error", "detail": str(exc)})
+                    return
+                await send_json({"type": "stream_info", "title": meta["title"], "is_live": meta["is_live"],
+                                 "duration": meta["duration"], "source": "youtube"})
+                url = meta["url"]
             cap = await asyncio.to_thread(cv2.VideoCapture, url)
             if not cap.isOpened():
-                await send_json({"type": "error", "detail": f"could not open stream {url}"})
+                await send_json({"type": "error", "detail": "could not open the stream"})
                 return
+            fps = cap.get(cv2.CAP_PROP_FPS)
+            fps = fps if 1 <= fps <= 120 else 30.0
+            last_jpg: bytes | None = None
+            last_image = None
+
+            async def process_and_send(image):
+                nonlocal last_jpg, last_image
+                result = await asyncio.to_thread(session.process, image, n / fps)
+                ok, jpg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                last_jpg, last_image = jpg.tobytes(), image
+                async with send_lock:
+                    await ws.send_bytes(last_jpg)
+                    await ws.send_json({"type": "result", **result})
+
             try:
                 n = 0
+                clock = time.monotonic()
                 while True:
+                    if not running.is_set():
+                        # Show the frame we stopped on, then wait for the calibration.
+                        async with send_lock:
+                            if last_jpg is not None:
+                                await ws.send_bytes(last_jpg)
+                            await ws.send_json({"type": "paused"})
+                        await running.wait()
+                        if anchor["pending"] and last_image is not None:
+                            anchor["pending"] = False
+                            await process_and_send(last_image)
+                        clock = time.monotonic() - n / fps
+                    # Keep to real time: drop frames we are behind on (grab skips
+                    # decoding), and wait when a file or VOD runs ahead of the clock.
+                    behind = (time.monotonic() - clock) - n / fps
+                    if behind > 2 / fps:
+                        ok = await asyncio.to_thread(cap.grab)
+                        if not ok:
+                            await send_json({"type": "ended"})
+                            return
+                        n += 1
+                        continue
+                    if behind < 0:
+                        await asyncio.sleep(-behind)
                     ok, image = await asyncio.to_thread(cap.read)
                     if not ok:
                         await send_json({"type": "ended"})
@@ -488,11 +608,7 @@ def create_app() -> FastAPI:
                     h, w = image.shape[:2]
                     if w > 1280:
                         image = cv2.resize(image, (1280, int(h * 1280 / w)))
-                    result = await asyncio.to_thread(session.process, image)
-                    ok, jpg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 80])
-                    async with send_lock:
-                        await ws.send_bytes(jpg.tobytes())
-                        await ws.send_json({"type": "result", **result})
+                    await process_and_send(image)
             finally:
                 cap.release()
 
@@ -519,7 +635,13 @@ def create_app() -> FastAPI:
                 try:
                     if kind == "calibrate":
                         r = session.calibrate(data["points"], int(data["width"]), int(data["height"]))
+                        if stream_task and not stream_task.done():
+                            anchor["pending"] = True
                         await send_json({"type": "calibrated", **r})
+                    elif kind == "pause":
+                        running.clear()
+                    elif kind == "resume":
+                        running.set()
                     elif kind == "record":
                         session.recording = bool(data.get("on"))
                         await send_json({"type": "recording", "on": session.recording})
@@ -534,15 +656,27 @@ def create_app() -> FastAPI:
                     elif kind == "stream":
                         if stream_task:
                             stream_task.cancel()
+                        running.set()
+                        anchor["pending"] = False
+                        if data.get("video_id"):
+                            folder, info = _video(str(data["video_id"]))
+                            stream_task = asyncio.create_task(run_stream(
+                                str(folder / info["file"]), max(1, int(data.get("every", 1))),
+                                title=info.get("filename") or info["id"]))
+                            continue
                         url = str(data.get("url", ""))
                         if not re.match(r"^(rtsp|rtmp|https?|udp|srt)://", url):
-                            raise ValueError("stream URL must start with rtsp://, rtmp://, http(s)://, udp:// or srt://")
+                            raise ValueError("stream URL must be a YouTube link or start with rtsp://, rtmp://, "
+                                             "http(s)://, udp:// or srt://")
                         stream_task = asyncio.create_task(run_stream(url, max(1, int(data.get("every", 1)))))
                     elif kind == "stop_stream" and stream_task:
                         stream_task.cancel()
                         stream_task = None
+                        running.set()
                 except (ValueError, KeyError) as exc:
                     await send_json({"type": "error", "detail": str(exc)})
+                except HTTPException as exc:
+                    await send_json({"type": "error", "detail": str(exc.detail)})
         except WebSocketDisconnect:
             pass
         finally:

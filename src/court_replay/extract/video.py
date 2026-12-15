@@ -42,6 +42,12 @@ def _capture(path: str):
 _lock = threading.Lock()
 
 
+def forget(folder: Path) -> None:
+    """Close cached readers (before a video's folder is deleted)."""
+    with _lock:
+        _capture.cache_clear()
+
+
 def read_frame(path: Path, n: int) -> np.ndarray:
     cv2 = _cv2()
     with _lock:

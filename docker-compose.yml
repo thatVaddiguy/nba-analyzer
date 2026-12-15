@@ -10,4 +10,8 @@ services:
       - "${COURT_REPLAY_PORT:-8000}:8000"
     volumes:
       - ./data:/data
+    # If YouTube asks the server to prove it isn't a bot, export your browser's
+    # YouTube cookies to ./data/cookies.txt and uncomment:
+    # environment:
+    #   COURT_REPLAY_YTDLP_COOKIES: /data/cookies.txt
     restart: unless-stopped
