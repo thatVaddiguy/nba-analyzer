@@ -77,8 +77,10 @@ export function videoPanel(caps) {
     jobsBox.replaceChildren(...jobs.map((j) => el('div', { class: `vp-job ${j.state}` },
       el('div', { class: 'vp-job-top' },
         el('b', {}, (j.kind === 'autocalibrate' ? '⌖ ' : '') + (j.title || j.url || 'YouTube video')),
-        j.state === 'error' ? el('button', { class: 'icon-btn', title: 'Dismiss', onclick: () => { seen.add(`x${j.id}`); poll(); } }, '✕') : null),
-      j.state === 'error' ? el('small', { class: 'err' }, j.message) :
+        j.state === 'error' || j.state === 'cancelled' ? el('button', { class: 'icon-btn', title: 'Dismiss', onclick: () => { seen.add(`x${j.id}`); poll(); } }, '✕') :
+          el('button', { class: 'icon-btn', title: 'Cancel', onclick: () => api(`/api/jobs/${j.id}`, { method: 'DELETE' }).then(poll).catch((err) => toast(err.message, 'error')) }, '✕')),
+      j.state === 'error' || j.state === 'cancelled' ? el('small', { class: 'err' }, j.message) :
+        j.state === 'queued' && j.position > 1 ? el('small', {}, `Waiting: #${j.position} in line`) :
         el('div', {}, el('div', { class: 'progress' }, el('div', { class: 'bar', style: { width: `${Math.round((j.progress || 0) * 100)}%` } })), el('small', {}, j.message)))));
   }
 

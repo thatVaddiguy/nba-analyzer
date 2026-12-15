@@ -1,11 +1,16 @@
 # syntax=docker/dockerfile:1
 #
-# Two targets:
+# Three targets:
 #   full (default) – adds CPU PyTorch + RF-DETR so you can extract tracking from
 #                    broadcast footage and run the live overlay.
-#   lite           – replay viewer, demo games, SportVU/CSV import and stats only.
+#   gpu            – the same with CUDA PyTorch, for NVIDIA GPUs (run with
+#                    --gpus all, or the compose.gpu.yml file). Large: several GB.
+#   lite           – replay viewer, demo games, SportVU/CSV import and stats.
+#                    With COURT_REPLAY_INFERENCE pointing at a gpu container it
+#                    can also extract footage and run the live overlay.
 #
 #   docker build -t court-replay .                 # full
+#   docker build --target gpu -t court-replay:gpu .
 #   docker build --target lite -t court-replay .   # lite
 
 FROM python:3.12-slim AS base
@@ -17,7 +22,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
 WORKDIR /app
 COPY pyproject.toml README.md LICENSE ./
 COPY src ./src
-RUN pip install .
+RUN pip install ".[queue]"
 RUN useradd --create-home --uid 1000 app && mkdir -p /data && chown app /data
 VOLUME ["/data"]
 EXPOSE 8000
@@ -28,9 +33,21 @@ CMD ["court-replay", "serve", "--host", "0.0.0.0", "--port", "8000"]
 FROM base AS lite
 USER app
 
+FROM base AS gpu
+# CUDA wheels bring their own CUDA runtime; the host needs only the NVIDIA
+# driver and the NVIDIA Container Toolkit.
+ARG TORCH_INDEX=https://download.pytorch.org/whl/cu124
+RUN pip install --index-url "$TORCH_INDEX" torch torchvision \
+ && pip install ".[extract]"
+ENV COURT_REPLAY_WEIGHTS=/opt/weights
+RUN mkdir -p /opt/weights \
+ && (python -c "from court_replay.extract.detect import RFDetrDetector; RFDetrDetector('nano', device='cpu')._load()" \
+     || echo "detector weights will be downloaded on first use") \
+ && chown -R app /opt/weights
+USER app
+
 FROM base AS full
-# CPU wheels keep the image a fraction of the CUDA size. For an NVIDIA GPU,
-# change the index URL to a CUDA one (e.g. .../whl/cu124) and run with --gpus all.
+# CPU wheels keep the image a fraction of the CUDA size (see the gpu target).
 ARG TORCH_INDEX=https://download.pytorch.org/whl/cpu
 RUN pip install --index-url "$TORCH_INDEX" torch torchvision \
  && pip install ".[extract]"

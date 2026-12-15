@@ -1,4 +1,4 @@
-"""Command line: demo, import, stats, serve, extract."""
+"""Command line: demo, import, stats, serve, extract, worker, inference."""
 
 from __future__ import annotations
 
@@ -61,6 +61,18 @@ def main(argv: list[str] | None = None) -> int:
     e.add_argument("--away-name", default="Away")
     e.add_argument("--home-attacks", choices=["left", "right"])
 
+    w = sub.add_parser("worker", help="run queued jobs from the broker in COURT_REPLAY_REDIS (needs the queue extra)")
+    w.add_argument("--queues", default="gpu,default", help="comma-separated RQ queues, in priority order")
+    w.add_argument("--redis", help="broker URL (default: $COURT_REPLAY_REDIS)")
+    w.add_argument("--burst", action="store_true", help="exit once the queues are empty")
+
+    inf = sub.add_parser("inference", help="serve the detector to other processes, batching their frames")
+    inf.add_argument("--host", default="0.0.0.0")
+    inf.add_argument("--port", type=int, default=7000)
+    inf.add_argument("--device", default="auto", help="auto, cuda, cuda:1, mps or cpu")
+    inf.add_argument("--batch", type=int, help="largest batch (default: $COURT_REPLAY_BATCH or 8)")
+    inf.add_argument("--wait-ms", type=float, help="how long to wait to fill a batch (default 8)")
+
     args = p.parse_args(argv)
     clips = data_dir() / "clips"
     if args.cmd == "demo":
@@ -99,6 +111,31 @@ def main(argv: list[str] | None = None) -> int:
                               args.home_attacks, auto_calibrate=args.auto_calibrate)
         extract(args.video, cal, args.out, opts, lambda f, m: print(f"{f:5.0%} {m}", file=sys.stderr))
         print(f"wrote {args.out}", file=sys.stderr)
+    elif args.cmd == "worker":
+        import os
+
+        url = args.redis or os.environ.get("COURT_REPLAY_REDIS")
+        if not url:
+            p.error("worker needs --redis or COURT_REPLAY_REDIS (e.g. redis://valkey:6379/0)")
+        os.environ["COURT_REPLAY_REDIS"] = url
+        try:
+            from rq import Queue, Worker
+        except ImportError:
+            p.error("the worker needs RQ: pip install 'court-replay[queue]'")
+        from .jobs.queue import redis_connection
+
+        conn = redis_connection(url)
+        queues = [Queue(name.strip(), connection=conn) for name in args.queues.split(",") if name.strip()]
+        print(f"worker on {', '.join(q.name for q in queues)}", file=sys.stderr)
+        Worker(queues, connection=conn).work(burst=args.burst)
+    elif args.cmd == "inference":
+        import uvicorn
+
+        from .inference.service import create_inference_app, device_info
+
+        print(f"inference on {device_info(args.device)}", file=sys.stderr)
+        uvicorn.run(create_inference_app(args.device, args.batch, args.wait_ms), host=args.host, port=args.port,
+                    log_level="warning")
     return 0
 
 
