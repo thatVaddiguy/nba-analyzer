@@ -3,9 +3,15 @@
 No clicks: the court's lines are found in the picture and the court model
 (``court_model.court_polylines``) is fitted to them.
 
-1. ``line_mask``: thin, bright, unsaturated ridges (painted lines), with
-   people masked out. Blobs (shirts, speckle, logos' fills) are rejected by a
-   Hessian ridge test and a minimum length.
+1. ``court_view``: where the floor is and which pixels are court lines. No
+   court colours are assumed (every arena paints its floor differently). The
+   floor is the large smooth area around the picture's dominant floor colour;
+   lines are thin bars brighter *or* darker than both sides, plus the borders
+   of big painted areas (lanes, aprons) that many floors use instead of
+   painted lines; players are blobs whose gradients point every which way.
+   Court lines that fall off the visible floor (crowd, graphics, players)
+   don't count for or against a fit, and visible floor that maps far off the
+   court counts against it.
 2. ``search``: when there is no prior, score thousands of broadcast-camera
    hypotheses (pan, tilt, zoom from a sideline camera position) against the
    distance transform of the mask, all vectorised.
@@ -78,26 +84,256 @@ def line_response(L: np.ndarray, widths) -> np.ndarray:
     return best
 
 
-def line_mask(image: np.ndarray, boxes=None, min_len: int | None = None) -> np.ndarray:
-    """uint8 mask (0/255) of painted court lines, at the image's resolution."""
+@dataclass
+class CourtView:
+    """What a frame offers for calibration (all at the image's resolution)."""
+
+    mask: np.ndarray  # uint8 0/255: court line pixels (one pixel wide)
+    visible: np.ndarray | None = None  # bool: floor a court line could be seen on (None: everywhere)
+    floor_pts: np.ndarray | None = None  # sampled floor pixels (N x 2), for the floor-consistency check
+    quads: list = field(default_factory=list)  # 4-corner painted areas that may be a lane (image px)
+
+
+def _texture(L: np.ndarray, k: float) -> np.ndarray:
+    """Strong gradients pointing every which way (crowd, players), not one way (lines, edges)."""
+    g = cv2.GaussianBlur(L, (0, 0), 1.0)
+    gx = cv2.Sobel(g, cv2.CV_32F, 1, 0, ksize=3)
+    gy = cv2.Sobel(g, cv2.CV_32F, 0, 1, ksize=3)
+    r = int(9 * k) | 1
+    jxx, jyy, jxy = cv2.blur(gx * gx, (r, r)), cv2.blur(gy * gy, (r, r)), cv2.blur(gx * gy, (r, r))
+    tr = jxx + jyy
+    coherence = np.sqrt((jxx - jyy) ** 2 + 4 * jxy ** 2) / (tr + 1e-6)
+    return (np.sqrt(np.maximum(tr, 0)) > 25) & (coherence < 0.55)
+
+
+def _floor(image: np.ndarray, L: np.ndarray, tex: np.ndarray):
+    """(floor region, base-colour mask, painted areas), or None when no floor is found.
+
+    The floor's base colour is learnt per frame: the biggest smooth colour
+    cluster centred in the lower part of the picture.
+    """
     h, w = image.shape[:2]
+    k = w / 640
+    lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB).astype(np.float32)
+    edges = cv2.Canny(cv2.GaussianBlur(image, (0, 0), 1.0), 40, 100) > 0
+    smooth = cv2.blur(edges.astype(np.float32), (int(9 * k) | 1,) * 2) < 0.06
+    # Lightness counts half: lighting changes it along the floor more than the hue.
+    feat = np.stack([lab[..., 0] * 0.5, lab[..., 1], lab[..., 2]], -1)
+    pts = feat[smooth]
+    if len(pts) < 0.05 * h * w:
+        return None
+    rng = np.random.default_rng(0)
+    sample = pts[rng.choice(len(pts), min(len(pts), 6000), replace=False)]
+    n_clusters = 6
+    cv2.setRNGSeed(0)
+    _, _, centres = cv2.kmeans(sample, n_clusters, None,
+                               (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.5), 2, cv2.KMEANS_PP_CENTERS)
+    cls = np.linalg.norm(feat[:, :, None, :] - centres[None, None], axis=-1).argmin(-1)
+    seed, base, base_area = None, -1, 0
+    for c in range(n_clusters):
+        m = ((cls == c) & smooth).astype(np.uint8)
+        m[: h // 4] = 0
+        m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        n, lab_cc, st, centroids = cv2.connectedComponentsWithStats(m)
+        # A broadcast's floor sits in the middle and lower part; backdrops and stands sit higher.
+        ok = [i for i in range(1, n) if centroids[i, 1] > 0.42 * h]
+        if not ok:
+            continue
+        i = max(ok, key=lambda j: st[j, 4])
+        if st[i, 4] > base_area:
+            base_area, base, seed = st[i, 4], c, lab_cc == i
+    if seed is None or base_area < 0.04 * h * w:
+        return None
+    dist = np.linalg.norm(feat - centres[base], axis=-1)
+    crowd = cv2.blur(tex.astype(np.float32), (int(25 * k) | 1,) * 2) > 0.3
+    ck = int(5 * k) | 1
+    region = cv2.morphologyEx(((~crowd) | (dist < 12)).astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((ck, ck), np.uint8))
+    n, lab_cc, st, centroids = cv2.connectedComponentsWithStats(region)
+    ids = np.unique(lab_cc[seed])
+    ids = ids[ids > 0]
+    if not len(ids):
+        return None
+    region = np.isin(lab_cc, ids)
+    # Players bunched along a lane can wall part of the floor off from the
+    # seed: sizeable smooth pieces of the floor's own colour count too.
+    bare = cv2.morphologyEx(((dist < 16) & smooth).astype(np.uint8), cv2.MORPH_OPEN, np.ones((ck, ck), np.uint8))
+    n, lab_cc, st, centroids = cv2.connectedComponentsWithStats(bare)
+    more = [i for i in range(1, n) if st[i, 4] > 0.004 * h * w and centroids[i, 1] > 0.3 * h]
+    region |= np.isin(lab_cc, more)
+    region = cv2.morphologyEx(region.astype(np.uint8) * 255, cv2.MORPH_CLOSE, np.ones((3 * ck, 3 * ck), np.uint8))
+    contours, _ = cv2.findContours(region, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    floor = np.zeros_like(region)
+    cv2.drawContours(floor, contours, -1, 255, -1)
+    floor = floor > 0
+    # Painted areas, one label per colour cluster, so a lane doesn't merge with an apron.
+    paint = np.zeros((h, w), np.int8) - 1
+    far = np.linalg.norm(centres - centres[base], axis=1) > 26
+    cand = ~tex & far[cls] & (dist > 20)
+    cand[: h // 5] = False  # stands and signage
+    for c in np.flatnonzero(far):
+        pm = cv2.morphologyEx(((cls == c) & cand).astype(np.uint8), cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        # Pieces a few pixels apart (players and lines cut a lane up) go together.
+        r = int(15 * k) | 1
+        n, lab_cc = cv2.connectedComponents(cv2.dilate(pm, np.ones((r, r), np.uint8)))
+        if n < 2:
+            continue
+        lab_cc = np.where(pm > 0, lab_cc, 0)
+        # A painted area that lies mostly on the floor belongs to it whole:
+        # a lane often runs past the edge of the floor found so far.
+        area = np.bincount(lab_cc.ravel(), minlength=n)
+        on = np.bincount(lab_cc[floor], minlength=n)
+        keep = np.zeros(n, bool)
+        keep[1:] = (on[1:] >= 0.3 * area[1:]) & (area[1:] >= 0.002 * h * w)
+        sel = keep[lab_cc] | ((cls == c) & cand & floor)
+        paint[sel] = c
+        floor |= keep[lab_cc]
+    return floor, (dist < 16) & floor, paint
+
+
+def _quad(contour: np.ndarray) -> np.ndarray | None:
+    """Four corners of a roughly four-sided region (players cut bites out of it: use the hull)."""
+    hull = cv2.convexHull(contour)
+    peri = cv2.arcLength(hull, True)
+    for eps in np.linspace(0.01, 0.08, 15):
+        approx = cv2.approxPolyDP(hull, eps * peri, True)
+        if len(approx) == 4:
+            return approx.reshape(4, 2).astype(float)
+        if len(approx) < 4:
+            return None
+    return None
+
+
+def _paint_borders(paint: np.ndarray, base: np.ndarray, quads: list | None = None) -> np.ndarray:
+    """Borders between bare floor and big, compact painted areas (lanes, aprons, circles).
+
+    Compact four-sided areas are also returned in `quads`: on most courts the
+    lane is painted, and its corners pin the camera down on their own.
+    """
+    h, w = paint.shape
+    big = np.zeros((h, w), np.uint8)
+    for c in np.unique(paint[paint >= 0]):
+        pm = cv2.morphologyEx((paint == c).astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+        pm = cv2.morphologyEx(pm, cv2.MORPH_CLOSE, np.ones((7, 7), np.uint8))
+        n, lab_cc, st, _ = cv2.connectedComponentsWithStats(pm)
+        for i in range(1, n):
+            area = st[i, 4]
+            if area < 0.004 * h * w:
+                continue  # lettering, small logos
+            comp = (lab_cc == i).astype(np.uint8)
+            contours, _ = cv2.findContours(comp, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+            contour = max(contours, key=cv2.contourArea)
+            hull = cv2.contourArea(cv2.convexHull(contour))
+            solid = area / max(hull, 1.0)
+            if area > 0.04 * h * w or solid > 0.75:  # big (apron) or compact (lane)
+                big[comp > 0] = 255
+        if quads is None:
+            continue
+        # Lane candidates: same-colour pieces close together (players split a lane), as one shape.
+        r = int(15 * w / 640) | 1
+        groups = cv2.dilate(pm, np.ones((r, r), np.uint8))
+        n, lab_g, st, _ = cv2.connectedComponentsWithStats(groups)
+        for i in range(1, n):
+            piece = (lab_g == i) & (pm > 0)
+            area = int(piece.sum())
+            if not 0.004 * h * w <= area <= 0.3 * h * w:
+                continue
+            hull_pts = cv2.convexHull(cv2.findNonZero(piece.astype(np.uint8)))
+            hull = cv2.contourArea(hull_pts)
+            if area / max(hull, 1.0) < 0.6:
+                continue
+            q = _quad(hull_pts)
+            if q is not None and cv2.contourArea(q.astype(np.float32)) > 0.8 * hull:
+                quads.append(q)
+                big[piece] = 255  # its edges are lane lines, however cut up by players
+    border = cv2.morphologyEx(big, cv2.MORPH_GRADIENT, np.ones((3, 3), np.uint8)) > 0
+    near_base = cv2.dilate(cv2.morphologyEx(base.astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8)),
+                           np.ones((7, 7), np.uint8)) > 0
+    out = border & near_base
+    out[:3], out[-3:], out[:, :3], out[:, -3:] = False, False, False, False
+    return out.astype(np.uint8) * 255
+
+
+def _people(tex: np.ndarray, floor: np.ndarray, k: float) -> np.ndarray:
+    """Players and referees on the floor: textured blobs (lines are too coherent to count)."""
+    blobs = cv2.morphologyEx((tex & floor).astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
+    n, lab_cc, st, _ = cv2.connectedComponentsWithStats(blobs)
+    keep = np.zeros(n, bool)
+    keep[1:] = st[1:, 4] >= int(60 * k * k)
+    r = int(7 * k) | 1
+    return cv2.dilate(np.where(keep[lab_cc], 255, 0).astype(np.uint8), np.ones((r, r), np.uint8)) > 0
+
+
+def _long(mask: np.ndarray, min_len: int) -> np.ndarray:
+    n, lab_cc, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
+    keep = np.zeros(n, bool)
+    keep[1:] = np.maximum(stats[1:, cv2.CC_STAT_WIDTH], stats[1:, cv2.CC_STAT_HEIGHT]) >= min_len
+    return np.where(keep[lab_cc], 255, 0).astype(np.uint8)
+
+
+def court_view(image: np.ndarray, boxes=None, min_len: int | None = None) -> CourtView:
+    """Court lines and the visible floor, at the image's resolution."""
+    h, w = image.shape[:2]
+    k = w / 640
     lab = cv2.cvtColor(image, cv2.COLOR_BGR2LAB)
     L = cv2.GaussianBlur(lab[..., 0].astype(np.float32), (0, 0), 0.8)
-    chroma = np.hypot(lab[..., 1].astype(np.float32) - 128, lab[..., 2].astype(np.float32) - 128)
-    k = w / 640
-    resp = line_response(L, sorted({max(2.0, r * k) for r in (2, 3.5, 6)}))
-    mask = ((resp > 18) & (chroma < 35)).astype(np.uint8) * 255
+    widths = sorted({max(2.0, r * k) for r in (2, 3.5, 6)})
+    min_len = min_len or max(14, int(w / 30))
+    people = np.zeros((h, w), bool)
     if boxes is not None:
         for x1, y1, x2, y2 in np.asarray(boxes, float).reshape(-1, 4):
             pad = 0.1 * (x2 - x1)
-            mask[max(0, int(y1 - pad)) : max(0, int(y2 + pad)), max(0, int(x1 - pad)) : max(0, int(x2 + pad))] = 0
-    # Keep long components only (painted lines run on; speckle doesn't).
-    min_len = min_len or max(14, int(w / 30))
-    n, lab_cc, stats, _ = cv2.connectedComponentsWithStats(mask, connectivity=8)
-    keep = np.zeros(n, bool)
-    span = np.maximum(stats[:, cv2.CC_STAT_WIDTH], stats[:, cv2.CC_STAT_HEIGHT])
-    keep[1:] = span[1:] >= min_len
-    return skeleton(np.where(keep[lab_cc], 255, 0).astype(np.uint8))
+            people[max(0, int(y1 - pad)) : max(0, int(y2 + pad)), max(0, int(x1 - pad)) : max(0, int(x2 + pad))] = True
+    tex = _texture(L, k)
+    found = _floor(image, L, tex)
+    if found is None:
+        # No floor found (synthetic or unusual pictures): bright, unsaturated bars anywhere.
+        chroma = np.hypot(lab[..., 1].astype(np.float32) - 128, lab[..., 2].astype(np.float32) - 128)
+        mask = ((line_response(L, widths) > 18) & (chroma < 35) & ~people).astype(np.uint8) * 255
+        return CourtView(skeleton(_long(mask, min_len)))
+    floor, base, paint = found
+    people |= _people(tex, floor, k)
+    resp = np.maximum(line_response(L, widths), line_response(-L, widths))
+    lines = skeleton(_long(((resp > 16) & floor & ~people).astype(np.uint8) * 255, min_len))
+    quads: list = []
+    borders = skeleton(_paint_borders(paint, base, quads))
+    borders[people] = 0
+    visible = floor & ~people
+    ys, xs = np.nonzero(floor)
+    pick = np.random.default_rng(1).choice(len(xs), min(400, len(xs)), replace=False)
+    return CourtView(lines | borders, visible, np.c_[xs[pick], ys[pick]].astype(float), quads)
+
+
+def lane_hypotheses(view: CourtView, size) -> list:
+    """(court -> image homography, (lane corners, quad corners)) for each way a
+    painted four-sided area can be a lane.
+
+    Each quad is tried as either lane, with every way round its corners go;
+    implausible cameras (mirrored, far side) are dropped and the rest are left
+    for scoring against the whole court.
+    """
+    from ..tracking import FREE_THROW_DIST, HALF_L, LANE_WIDTH
+
+    out = []
+    a, b, hw = HALF_L - FREE_THROW_DIST, HALF_L, LANE_WIDTH / 2
+    for q in view.quads:
+        for side in (1, -1):
+            court = np.array([[a, -hw], [b, -hw], [b, hw], [a, hw]]) * [side, 1]
+            for flip in (False, True):
+                img = q[::-1] if flip else q
+                for r in range(4):
+                    corners = np.roll(img, r, axis=0)
+                    try:
+                        H = _fit(court, corners)
+                    except np.linalg.LinAlgError:
+                        continue
+                    if np.isfinite(H).all() and _plausible(H, size):
+                        out.append((H / H[2, 2], (court, corners)))
+    return out
+
+
+def line_mask(image: np.ndarray, boxes=None, min_len: int | None = None) -> np.ndarray:
+    """uint8 mask (0/255) of court lines, at the image's resolution."""
+    return court_view(image, boxes, min_len).mask
 
 
 def skeleton(mask: np.ndarray) -> np.ndarray:
@@ -175,23 +411,30 @@ def _plausible(H: np.ndarray, size) -> bool:
 class _Target:
     """Distance transform of a line mask, for fast lookups."""
 
-    def __init__(self, mask: np.ndarray, cap: float):
+    def __init__(self, mask: np.ndarray, cap: float, visible: np.ndarray | None = None):
         self.h, self.w = mask.shape
         self.dt = cv2.distanceTransform(255 - mask, cv2.DIST_L2, 3).astype(np.float32)
         np.minimum(self.dt, cap, out=self.dt)
         self.cap = cap
         self.mask = mask
+        self.visible = visible
 
-    def lookup(self, u, v):
-        """Truncated distance at (u, v); `cap` outside the picture."""
+    def _inside(self, u, v):
         inside = (u >= 0) & (u <= self.w - 1) & (v >= 0) & (v <= self.h - 1)
         ui = np.clip(np.nan_to_num(u, nan=-1), 0, self.w - 1).astype(np.int32)
         vi = np.clip(np.nan_to_num(v, nan=-1), 0, self.h - 1).astype(np.int32)
+        if self.visible is not None:
+            inside &= self.visible[vi, ui]  # off the visible floor: neither hit nor miss
+        return inside, ui, vi
+
+    def lookup(self, u, v):
+        """Truncated distance at (u, v); `cap` outside the visible floor (and `inside` False)."""
+        inside, ui, vi = self._inside(u, v)
         d = self.dt[vi, ui]
         return np.where(inside, d, self.cap), inside
 
     def smooth(self, u, v):
-        inside = (u >= 0) & (u <= self.w - 1) & (v >= 0) & (v <= self.h - 1)
+        inside, _, _ = self._inside(u, v)
         d = ndimage.map_coordinates(self.dt, [np.nan_to_num(v), np.nan_to_num(u)], order=1, mode="nearest")
         return np.where(inside, d, self.cap), inside
 
@@ -205,11 +448,18 @@ def _search_scores(Hs, target: _Target, sigma: float) -> np.ndarray:
     return good.sum(1) / (n_in + 40.0) * np.minimum(1.0, n_in / 40.0)
 
 
-def evaluate(H: np.ndarray, mask: np.ndarray, tol: float | None = None) -> AutoFit:
-    """How well the court projected with H agrees with a line mask."""
+def evaluate(H: np.ndarray, mask, tol: float | None = None) -> AutoFit:
+    """How well the court projected with H agrees with a line mask (or a CourtView).
+
+    The score is the F1 of precision (projected lines that land on detected
+    lines, over the visible floor) and recall (detected line pixels the model
+    explains), times the share of the visible floor that maps onto the court.
+    """
+    view = mask if isinstance(mask, CourtView) else CourtView(mask)
+    mask = view.mask
     h, w = mask.shape
     tol = tol or max(2.0, w / 320)
-    target = _Target(mask, 50.0)
+    target = _Target(mask, 50.0, view.visible)
     uv = homography.apply(H, _MODEL)
     d, inside = target.lookup(uv[:, 0], uv[:, 1])
     w_proj = np.c_[_MODEL, np.ones(len(_MODEL))] @ H[2]
@@ -231,6 +481,8 @@ def evaluate(H: np.ndarray, mask: np.ndarray, tol: float | None = None) -> AutoF
     on = mask > 0
     recall = float((near & on).sum() / max(1, on.sum()))
     score = 2 * precision * recall / (precision + recall) if precision + recall else 0.0
+    if view.floor_pts is not None:
+        score *= float(_on_court(H[None], view.floor_pts)[0])
     err = float(np.median(d[inside & (d <= tol * 3)])) if (inside & (d <= tol * 3)).any() else float("inf")
     return AutoFit(H, score, precision, recall, err, n_in)
 
@@ -307,8 +559,17 @@ def _anchor_points(H: np.ndarray, size) -> np.ndarray | None:
     return pts
 
 
-def polish(H: np.ndarray, mask: np.ndarray, caps=(20.0, 8.0, 3.0), max_nfev: int = 40) -> np.ndarray:
-    """Least-squares finish on the smooth distance transform (sub-pixel)."""
+def polish(H: np.ndarray, mask, caps=(20.0, 8.0, 3.0), max_nfev: int = 40, anchors=None) -> np.ndarray:
+    """Least-squares finish on the smooth distance transform (sub-pixel).
+
+    Only model points on the visible floor at the start of each stage count,
+    so the fit can't improve by sliding lines off the floor. `anchors`
+    (court points, image points) hold the fit near points known from
+    elsewhere, such as the corners of a painted lane: on a frame with few
+    clean lines they stop it settling on clutter.
+    """
+    view = mask if isinstance(mask, CourtView) else CourtView(mask)
+    mask = view.mask
     size = (mask.shape[1], mask.shape[0])
     for cap in caps:
         court = _anchor_points(H, size)
@@ -316,15 +577,25 @@ def polish(H: np.ndarray, mask: np.ndarray, caps=(20.0, 8.0, 3.0), max_nfev: int
             return H
         target = _Target(mask, cap)
         x0 = homography.apply(H, court).ravel()
+        uv0 = homography.apply(H, _MODEL)
+        use = _Target(mask, cap, view.visible)._inside(uv0[:, 0], uv0[:, 1])[0]
+        if use.sum() < 20:
+            return H
+        model = _MODEL[use]
 
         def residuals(x):
             try:
                 Hx = _fit(court, x.reshape(4, 2))
             except np.linalg.LinAlgError:
-                return np.full(len(_MODEL), cap)
-            uv = homography.apply(Hx, _MODEL)
+                return np.full(len(model), cap)
+            uv = homography.apply(Hx, model)
             d, _ = target.smooth(uv[:, 0], uv[:, 1])
-            return d
+            if anchors is None:
+                return d
+            # Each corner weighs as much as a tenth of the lines; a few pixels'
+            # slack (players hide corners) costs little.
+            off = (homography.apply(Hx, anchors[0]) - anchors[1]).ravel()
+            return np.r_[d, off * np.sqrt(0.1 * len(model) / len(off)) / 4]
 
         try:
             res = optimize.least_squares(residuals, x0, loss="soft_l1", f_scale=cap / 3, max_nfev=max_nfev, diff_step=1e-3)
@@ -335,7 +606,10 @@ def polish(H: np.ndarray, mask: np.ndarray, caps=(20.0, 8.0, 3.0), max_nfev: int
 
 
 # ------------------------------------------------------------------- search
-_POSITIONS = ((0.0, 60.0, 30.0),)
+# Where broadcast cameras sit: low and close (smaller arenas, the synthetic
+# renders) and high and far (an NBA arena's main camera, often 100+ ft back
+# and 40-50 ft up). The optimiser moves the camera from there.
+_POSITIONS = ((0.0, 60.0, 30.0), (0.0, 130.0, 50.0))
 
 
 def _camera(params, size) -> np.ndarray:
@@ -343,7 +617,7 @@ def _camera(params, size) -> np.ndarray:
     return cameras([pan], [tilt], [np.exp(logf)], (cx, cy, cz), size, (du, dv))[0]
 
 
-def _smooth_score(H: np.ndarray, target: _Target, sigma: float) -> float:
+def _smooth_score(H: np.ndarray, target: _Target, sigma: float, floor_pts=None) -> float:
     uv = homography.apply(H, _MODEL_COARSE)
     wv = np.c_[_MODEL_COARSE, np.ones(len(_MODEL_COARSE))] @ H[2]
     if not np.isfinite(uv).all():
@@ -352,20 +626,24 @@ def _smooth_score(H: np.ndarray, target: _Target, sigma: float) -> float:
     inside &= wv > 0
     n_in = inside.sum()
     good = (np.exp(-0.5 * (d / sigma) ** 2) * inside).sum()
-    return float(good / (n_in + 40.0) * min(1.0, n_in / 40.0))
+    score = float(good / (n_in + 40.0) * min(1.0, n_in / 40.0))
+    if floor_pts is not None:
+        score *= float(_on_court(H[None], floor_pts)[0])
+    return score
 
 
-def optimise_camera(params, target: _Target, size, sigmas=(10.0, 5.0, 2.5), maxfev: int = 400, step=None):
+def optimise_camera(params, target: _Target, size, sigmas=(10.0, 5.0, 2.5), maxfev: int = 400, step=None,
+                    floor_pts=None):
     """Continuous pan / tilt / zoom / position / image-centre search."""
     x = np.asarray(params, float)
     w = size[0]
     step = np.array([2.0, 1.5, 0.12, 6.0, 8.0, 6.0, w / 30, w / 30]) if step is None else step
     for sigma in sigmas:
         def cost(p):
-            if not (2 < p[1] < 70 and 15 < p[4] < 150 and 5 < p[5] < 90 and abs(p[3]) < 40
+            if not (2 < p[1] < 70 and 15 < p[4] < 260 and 5 < p[5] < 130 and abs(p[3]) < 40
                     and abs(p[6]) < w / 4 and abs(p[7]) < w / 4):
                 return 1.0
-            return -_smooth_score(_camera(p, size), target, sigma)
+            return -_smooth_score(_camera(p, size), target, sigma, floor_pts)
         simplex = np.vstack([x] + [x + np.eye(8)[i] * step[i] for i in range(8)])
         res = optimize.minimize(cost, x, method="Nelder-Mead",
                                 options={"initial_simplex": simplex, "maxfev": maxfev, "xatol": 0.05, "fatol": 1e-4})
@@ -416,6 +694,32 @@ def _recall(Hs: np.ndarray, samples: np.ndarray, tol_px: float) -> np.ndarray:
     return out
 
 
+def _on_court(Hs: np.ndarray, floor_pts: np.ndarray, margin: float = 9.0) -> np.ndarray:
+    """Share of the visible floor that maps onto the court or its apron, per H.
+
+    A fit that puts floor where there is no court (beyond the baselines, or
+    the far side of the arena) is wrong, however well its lines match.
+    """
+    from ..tracking import HALF_L, HALF_W
+
+    Hs = np.asarray(Hs, np.float64)
+    out = np.zeros(len(Hs))
+    det = np.linalg.det(Hs)
+    good = np.isfinite(det) & (np.abs(det) > 1e-12)
+    if not good.any():
+        return out
+    Hinv = np.linalg.inv(Hs[good]).astype(np.float32)
+    pts = np.c_[floor_pts, np.ones(len(floor_pts))].astype(np.float32)
+    for s in range(0, len(Hinv), 2000):
+        q = np.einsum("nij,pj->npi", Hinv[s : s + 2000], pts)
+        with np.errstate(divide="ignore", invalid="ignore"):
+            x, y = q[..., 0] / q[..., 2], q[..., 1] / q[..., 2]
+        ok = (np.abs(x) <= HALF_L + margin) & (np.abs(y) <= HALF_W + margin)
+        idx = np.nonzero(good)[0][s : s + 2000]
+        out[idx] = ok.mean(1)
+    return out
+
+
 def _grid(position, size):
     """Camera hypotheses spaced by where the picture's centre lands on the floor:
     the more zoomed in, the finer the spacing, so every view has a neighbour
@@ -434,12 +738,14 @@ def _grid(position, size):
     return np.concatenate(out_p), np.concatenate(out_t), np.concatenate(out_f)
 
 
-def search(mask: np.ndarray, top: int = 6, thorough: bool = False) -> list:
-    """Best camera hypotheses for a mask with no prior: a coarse grid, then
-    continuous optimisation of the most promising distinct grid points."""
+def search(mask, top: int = 6, thorough: bool = False) -> list:
+    """Best camera hypotheses for a mask (or CourtView) with no prior: a coarse
+    grid, then continuous optimisation of the most promising distinct grid points."""
+    view = mask if isinstance(mask, CourtView) else CourtView(mask)
+    mask = view.mask
     h, w = mask.shape
     size = (w, h)
-    target = _Target(mask, 40.0)
+    target = _Target(mask, 40.0, view.visible)
     sigma = 12.0 * w / 640
     ys, xs = np.nonzero(mask)
     if len(xs) == 0:
@@ -451,12 +757,16 @@ def search(mask: np.ndarray, top: int = 6, thorough: bool = False) -> list:
         P, T, F = _grid(position, size)
         Hs = cameras(P, T, F, position, size)
         sc = np.concatenate([_search_scores(Hs[i : i + 2500], target, sigma) for i in range(0, len(Hs), 2500)])
-        idx = np.argsort(sc)[::-1][:250]
+        if view.floor_pts is not None:
+            sc = sc * _on_court(Hs, view.floor_pts[::4])
+        idx = np.argsort(sc)[::-1][:400]
         # Rerank by precision and recall together: a view that touches many
         # detected lines but explains few of them loses.
         prec = sc[idx] / max(sc[idx].max(), 1e-9)
         rec = _recall(Hs[idx], samples, 2.2 * sigma)
         f1 = 2 * prec * rec / np.maximum(prec + rec, 1e-9)
+        if view.floor_pts is not None:
+            f1 = f1 * _on_court(Hs[idx], view.floor_pts)
         for k in np.argsort(f1)[::-1][: top * 3]:
             i = idx[k]
             grid.append((float(f1[k]), Hs[i], np.r_[P[i], T[i], np.log(F[i]), position, 0.0, 0.0]))
@@ -471,13 +781,14 @@ def search(mask: np.ndarray, top: int = 6, thorough: bool = False) -> list:
         seeds.append((s, H, p))
         if len(seeds) >= top:
             break
-    smooth_target = _Target(mask, 30.0)
+    smooth_target = _Target(mask, 30.0, view.visible)
+    fp = view.floor_pts
     # A short first pass for every seed, then the full passes for the best three.
-    first = [optimise_camera(p, smooth_target, size, sigmas=(10.0,), maxfev=180) for _, _, p in seeds]
+    first = [optimise_camera(p, smooth_target, size, sigmas=(10.0,), maxfev=180, floor_pts=fp) for _, _, p in seeds]
     first.sort(key=lambda r: -r[1])
     out = []
     for q, _, step in first if thorough else first[:3]:
-        q, score, _ = optimise_camera(q, smooth_target, size, sigmas=(5.0, 2.5), maxfev=300, step=step)
+        q, score, _ = optimise_camera(q, smooth_target, size, sigmas=(5.0, 2.5), maxfev=300, step=step, floor_pts=fp)
         H = _camera(q, size)
         if _plausible(H, size):
             out.append((score, H))
@@ -495,8 +806,16 @@ def _visible_landmarks(H: np.ndarray, size, margin: float = 0.02) -> dict:
     return out
 
 
+# Acceptance thresholds. On real broadcast footage (a floor was found) fits are
+# scored over the visible floor only and pay for floor that maps off the court;
+# on 40 hand-checked frames from NBA broadcasts every wrong fit scored 0.36 or
+# less. Pictures with no recognisable floor keep the stricter plain score.
+MIN_SCORE_FLOOR = 0.38
+MIN_SCORE_PLAIN = 0.45
+
+
 def auto_calibrate(image: np.ndarray, boxes=None, prior: np.ndarray | None = None,
-                   min_score: float = 0.45) -> AutoFit | None:
+                   min_score: float | None = None, thorough: bool | None = None) -> AutoFit | None:
     """Court -> image homography for a frame, or None when no court view is found.
 
     `boxes` are person boxes (x1, y1, x2, y2) to ignore; `prior` is a
@@ -508,17 +827,24 @@ def auto_calibrate(image: np.ndarray, boxes=None, prior: np.ndarray | None = Non
     small = cv2.resize(image, (int(round(w * scale)), int(round(h * scale))), interpolation=cv2.INTER_AREA) if scale != 1 else image
     S = np.diag([scale, scale, 1.0])
     sboxes = None if boxes is None or not len(boxes) else np.asarray(boxes, float).reshape(-1, 4) * scale
-    mask = line_mask(small, sboxes)
+    view = court_view(small, sboxes)
+    mask = view.mask
     if (mask > 0).sum() < 0.0015 * mask.size:
         return None  # too few line pixels: close-up, crowd or graphics
+    if view.visible is not None and view.visible.mean() < 0.08:
+        return None  # hardly any floor in view
+    if min_score is None:
+        min_score = MIN_SCORE_PLAIN if view.visible is None else MIN_SCORE_FLOOR
     size = (mask.shape[1], mask.shape[0])
-    def best_of(candidates):
-        coarse = [evaluate(H, mask) for H in candidates if _plausible(H, size)]
-        coarse.sort(key=lambda f: -f.score)
+
+    def best_of(candidates, anchors=None):
+        anchors = anchors or [None] * len(candidates)
+        coarse = [(evaluate(H, view), a) for H, a in zip(candidates, anchors) if _plausible(H, size)]
+        coarse.sort(key=lambda fa: -fa[0].score)
         best = None
-        for fit in coarse[:3]:
-            H = polish(fit.H, mask)
-            fit = evaluate(H, mask) if _plausible(H, size) else fit
+        for fit, a in coarse[:3]:
+            H = polish(fit.H, view, anchors=a)
+            fit = evaluate(H, view) if _plausible(H, size) else fit
             if best is None or fit.score > best.score:
                 best = fit
         return best
@@ -526,12 +852,21 @@ def auto_calibrate(image: np.ndarray, boxes=None, prior: np.ndarray | None = Non
     best = None
     if prior is not None:
         best = best_of([S @ prior])
-    if best is None or not best.ok(min_score):
-        found = best_of([H for _, H in search(mask)])
+    if (best is None or not best.ok(min_score)) and view.quads:
+        lanes = lane_hypotheses(view, size)
+        found = best_of([H for H, _ in lanes], [a for _, a in lanes])
         if found is not None and (best is None or found.score > best.score):
             best = found
     if best is None or not best.ok(min_score):
-        found = best_of([H for _, H in search(mask, thorough=True)])  # slower, rarely needed
+        found = best_of([H for _, H in search(view)])
+        if found is not None and (best is None or found.score > best.score):
+            best = found
+    if thorough is None:
+        thorough = view.visible is None
+    if (best is None or not best.ok(min_score)) and thorough:
+        # Every seed optimised: a few seconds more. Off by default on real floors (live use);
+        # whole-video calibration turns it on.
+        found = best_of([H for _, H in search(view, thorough=True)])
         if found is not None and (best is None or found.score > best.score):
             best = found
     if best is None or not best.ok(min_score):
@@ -605,11 +940,16 @@ def rim_pixels(H: np.ndarray, size, margin: float = 0.0) -> dict:
     return out
 
 
-def auto_keyframe(image: np.ndarray, frame: int, boxes=None, prior: np.ndarray | None = None):
-    """A calibration keyframe found automatically, or None."""
+def auto_keyframe(image: np.ndarray, frame: int, boxes=None, prior: np.ndarray | None = None,
+                  thorough: bool = True):
+    """A calibration keyframe found automatically, or None.
+
+    Keyframes are found offline, so this spends the extra seconds on the
+    thorough search by default (live overlays call auto_calibrate directly).
+    """
     from .calibration import Keyframe
 
-    fit = auto_calibrate(image, boxes, prior)
+    fit = auto_calibrate(image, boxes, prior, thorough=thorough)
     if fit is None:
         return None
     size = (image.shape[1], image.shape[0])
@@ -634,6 +974,7 @@ def calibrate_video(path, n_frames: int, fps: float, every_s: float = 4.0, start
     if len(picks) > max_frames:
         picks = [int(round(x)) for x in np.linspace(a, b - 1, max_frames)]
     found = []
+    prior = None
     for i, n in enumerate(picks):
         if progress:
             progress(i / len(picks), f"Finding the court: frame {i + 1} of {len(picks)}")
@@ -641,7 +982,10 @@ def calibrate_video(path, n_frames: int, fps: float, every_s: float = 4.0, start
             image = read_frame(path, n)
         except Exception:  # noqa: BLE001 - an unreadable frame is just skipped
             continue
-        kf = auto_keyframe(image, n)
+        # The previous sample's camera is tried first: it is cheap, and it is
+        # still only accepted if it scores well on this frame.
+        kf = auto_keyframe(image, n, prior=prior)
+        prior = None if kf is None else kf.homography
         if kf is not None:
             found.append(kf)
     if progress:

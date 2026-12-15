@@ -153,15 +153,36 @@ Downloading is against YouTube's terms unless you own the video or have
 permission, so use footage you have the rights to.
 
 ### Automatic court calibration
-The court lines are found without clicks. The server extracts a line mask
-(thin bright bars with little colour, players masked out) and searches over
-broadcast camera poses: pan, tilt, zoom and camera position. It refines the
-best poses against the mask and scores each by F1: how many projected court
-lines land on painted lines, and how many painted lines the model explains.
-A fit is kept only if it scores at least 0.45, the camera is on the near
-sideline, and enough of the court is in view. Close-ups, crowd shots and
-graphics give no fit rather than a wrong one. A frame takes about 1 s on CPU
-without a prior, and less when the previous fit is used as a starting point.
+The court lines are found without clicks, and nothing assumes a team's
+colours: every frame learns its own floor.
+
+1. **Floor.** The smooth parts of the picture are grouped by colour, and the
+   biggest group low in the frame is taken as the bare floor. The crowd is
+   recognised by its texture (strong edges pointing every way), not its colour.
+2. **Paint and lines.** Areas painted a different colour from the floor (lane,
+   apron, centre circle) give their borders; light or dark thin lines on the
+   floor are found too. Players and referees are masked out.
+3. **Camera.** A painted four-sided area is tried as either lane, which pins
+   the camera down at once. Otherwise a search over broadcast camera poses
+   (pan, tilt, zoom, position: low and close, or high and far as in an NBA
+   arena) is run, and the best poses are refined against the lines.
+4. **Score.** Each fit is scored by F1 (projected court lines that land on
+   lines, and lines the court explains), counting only the visible floor, and
+   by how much of the floor falls on the court. A fit is kept at 0.38 or more
+   when a floor was found, 0.45 or more otherwise, and only with the camera on
+   the near sideline. Close-ups, crowd shots and graphics give no fit rather
+   than a wrong one.
+
+A frame takes about 0.5 s on CPU when a lane is found and 3–5 s when the
+search has to run. On frames sampled every 3 s from four real broadcast
+clips, the court was found in 17 of 40 frames, and every fit was right. Of the
+other 23, three are close-ups (correctly left out) and the rest are wide shots
+the tuning doesn't yet catch: in some the floor isn't found, in others the
+lane is hidden by players or the lines are too faint to score well. During
+extraction, camera motion carries a fit along between keyframes, so a clip
+needs only some frames to be found. The tests also run
+real frames with their colours turned (purple paint to green, gold floor to
+blue) and expect the same fit.
 
 Where it runs:
 
@@ -178,9 +199,9 @@ Where it runs:
   at the start and after cuts, with a re-check every 5 s. A hand calibration
   wins until the camera cuts away.
 
-Auto-calibration is tuned on synthetic broadcast renders. Real arenas with
-busy floor art or heavy graphics may need a manual keyframe; that is what the
-Calibrate tools are for.
+Frames with no lane in view and few clean lines are often left without a
+fit; a manual keyframe fills the gap, which is what the Calibrate tools are
+for.
 
 ### Live overlay on real-time footage
 Open **● Live overlay** and choose a source:
