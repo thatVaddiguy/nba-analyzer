@@ -68,6 +68,24 @@ def reset_shared() -> None:
         _shared.clear()
 
 
+def _apple_chip() -> dict:
+    """Name and (unified) memory of an Apple Silicon Mac, from sysctl."""
+    import subprocess
+
+    def sysctl(key):
+        try:
+            return subprocess.run(["sysctl", "-n", key], capture_output=True, text=True, timeout=2).stdout.strip()
+        except (OSError, subprocess.SubprocessError):
+            return ""
+
+    name = sysctl("machdep.cpu.brand_string") or "Apple Silicon"
+    mem = sysctl("hw.memsize")
+    out = {"index": 0, "name": f"{name} (Metal)", "unified_memory": True}
+    if mem.isdigit():
+        out["memory_gb"] = round(int(mem) / 2**30, 1)
+    return out
+
+
 def device_info(device: str = "auto") -> dict:
     """What the detector will run on, without loading a model."""
     try:
@@ -81,6 +99,8 @@ def device_info(device: str = "auto") -> dict:
         for i in range(torch.cuda.device_count()):
             p = torch.cuda.get_device_properties(i)
             gpus.append({"index": i, "name": p.name, "memory_gb": round(p.total_memory / 2**30, 1)})
+    elif getattr(torch.backends, "mps", None) and torch.backends.mps.is_available():
+        gpus.append(_apple_chip())
     return {"device": select_device(device), "torch": torch.__version__, "gpus": gpus}
 
 

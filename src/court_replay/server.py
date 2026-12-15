@@ -194,9 +194,26 @@ def create_app() -> FastAPI:
             from .inference.service import device_info
 
             remote = os.environ.get("COURT_REPLAY_INFERENCE")
-            dev = {} if remote or not extract_available()[0] else device_info(os.environ.get("COURT_REPLAY_DEVICE") or "auto")
-            _cache_info["compute"] = {"queue": get_queue().backend, "inference": "remote" if remote else "local", **dev}
+            if remote:
+                dev = _remote_device(remote)
+            else:
+                dev = device_info(os.environ.get("COURT_REPLAY_DEVICE") or "auto") if extract_available()[0] else {}
+            info = {"queue": get_queue().backend, "inference": "remote" if remote else "local", **dev}
+            if remote and not dev:
+                return info  # the service may still be starting: ask again next time
+            _cache_info["compute"] = info
         return _cache_info["compute"]
+
+    def _remote_device(url: str) -> dict:
+        """Device and GPUs the inference service reports (empty if it doesn't answer)."""
+        import urllib.request
+
+        try:
+            with urllib.request.urlopen(url.rstrip("/") + "/health", timeout=2) as r:
+                h = json.loads(r.read())
+        except (OSError, ValueError):
+            return {}
+        return {k: h[k] for k in ("device", "torch", "gpus") if k in h}
 
     @app.get("/api/clips")
     def list_clips():

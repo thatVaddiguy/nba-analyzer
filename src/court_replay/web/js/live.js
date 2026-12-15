@@ -553,6 +553,8 @@ export async function openLive(root, start = null) {
       el('div', {}, el('b', {}, r ? `${r.proc_ms}` : '–'), el('small', {}, 'ms / frame on server')),
       el('div', {}, el('b', {}, S.serverStream ? '–' : S.latency ? `${Math.round(S.latency)}` : '–'), el('small', {}, 'ms round trip'))));
     if (caps.live === false) body.append(el('div', { class: 'warn' }, `${caps.extract_detail} Live overlay needs the detector (the default "full" Docker image has it).`));
+    const dev = deviceLabel(caps.compute);
+    if (dev) body.append(el('div', { class: 'calib-line' }, el('small', {}, 'Detector: '), el('b', {}, dev)));
     if (!r) {
       body.append(el('p', { class: 'note' }, 'Sources: your camera, a shared screen or browser tab (for example a live game playing in another tab), a local video file played in real time, a YouTube link (downloaded and kept, or streamed), a video stored on the server, or a stream URL (RTSP/RTMP/HLS) the server reads directly. Then calibrate once on a wide shot.'));
       side.replaceChildren(body);
@@ -596,4 +598,13 @@ export async function openLive(root, start = null) {
     api(`/api/videos/${encodeURIComponent(start.value)}`).then((v) => playStored(v.id, v.filename || v.id)).catch((err) => toast(err.message, 'error'));
   } else if (start?.kind === 'youtube') youtubeDialog(start.value);
   return () => { alive = false; stopSource(); if (S.ws) S.ws.close(); };
+}
+
+// "Apple M2 Pro (Metal)", "NVIDIA L4", "CPU": where the detector runs.
+function deviceLabel(c) {
+  if (!c || !c.device) return null;
+  const kind = String(c.device).split(':')[0];
+  const gpu = (c.gpus || [])[0];
+  const name = kind === 'cpu' ? 'CPU' : gpu ? gpu.name : kind.toUpperCase();
+  return c.inference === 'remote' ? `${name} (inference service)` : name;
 }

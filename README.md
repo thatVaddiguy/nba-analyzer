@@ -34,15 +34,24 @@ Clips and uploaded videos are kept in `./data`. Set `COURT_REPLAY_PORT` to use
 another port.
 
 ### Scaling out and GPUs
-For an NVIDIA GPU, or to run jobs on separate workers, use one of the compose
-override files:
+For an NVIDIA GPU, an Apple Silicon Mac, or to run jobs on separate workers,
+use one of the compose override files:
 
 ```bash
 # Durable job queue (Valkey) and CPU workers
 docker compose -f docker-compose.yml -f compose.queue.yml up --build --scale worker=3
-# One GPU inference service shared by every live stream and worker
+# One GPU inference service shared by every live stream and worker (NVIDIA, Linux)
 docker compose -f docker-compose.yml -f compose.gpu.yml up --build --scale worker=4
+# Apple Silicon (M1 and later): the detector runs natively on the Mac's GPU
+scripts/mac-inference.sh                                              # terminal 1
+docker compose -f docker-compose.yml -f compose.mac.yml up --build    # terminal 2
 ```
+
+Containers on macOS can't reach the Mac's GPU, so on a Mac the detector runs
+outside Docker and the app sends it frames. See
+[docs/apple-silicon.md](docs/apple-silicon.md), which also covers running
+everything natively. `court-replay device --bench 24` shows which device the
+detector uses (CUDA, Metal or CPU) and how fast it is.
 
 Detection is batched: frames from every live stream and extraction job going
 to the same model share forward passes. Jobs show their place in line and can
@@ -57,7 +66,8 @@ game, so you can try everything without any data.
 
 ```bash
 pip install -e ".[dev]"            # viewer, importers, stats
-pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu
+pip install torch torchvision --index-url https://download.pytorch.org/whl/cpu   # Linux/Windows CPU
+# On a Mac: pip install torch torchvision   (PyPI wheels use the Apple GPU)
 pip install -e ".[extract]"        # footage extraction and live overlay
 court-replay demo --serve          # writes a demo clip and opens the viewer on :8000
 pytest
@@ -246,6 +256,7 @@ court-replay stats data/clips/q2
 court-replay serve --host 0.0.0.0 --port 8000
 court-replay worker --redis redis://localhost:6379/0           # run queued jobs
 court-replay inference --device cuda --batch 16 --port 7000   # shared GPU detector
+court-replay device --bench 24                                # CUDA, Apple GPU (mps) or CPU? how fast?
 ```
 
 ## How the stats work (and what they are not)

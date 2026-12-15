@@ -47,10 +47,20 @@ class RFDetrDetector:
         self._fp16 = None
 
     def _use_fp16(self) -> bool:
-        """Half precision on CUDA (COURT_REPLAY_FP16=0 turns it off); full precision elsewhere."""
+        """Half precision on CUDA by default; on Apple MPS only when COURT_REPLAY_FP16=1.
+
+        COURT_REPLAY_FP16=0 turns it off everywhere. MPS autocast is newer and
+        model-dependent, so it is opt-in there; CPU always runs full precision.
+        """
         if self._fp16 is None:
             flag = (os.environ.get("COURT_REPLAY_FP16") or "auto").lower()
-            self._fp16 = flag not in ("0", "false", "no", "off") and select_device(self.device).startswith("cuda")
+            kind = select_device(self.device).split(":")[0]
+            if flag in ("0", "false", "no", "off"):
+                self._fp16 = False
+            elif flag in ("1", "true", "yes", "on"):
+                self._fp16 = kind in ("cuda", "mps")
+            else:
+                self._fp16 = kind == "cuda"
         return self._fp16
 
     def _predict(self, images, threshold):
@@ -58,11 +68,12 @@ class RFDetrDetector:
         if self._use_fp16():
             import torch
 
+            kind = select_device(self.device).split(":")[0]
             try:
-                with torch.autocast("cuda", dtype=torch.float16):
+                with torch.autocast(kind, dtype=torch.float16):
                     return model.predict(images, threshold=threshold)
             except RuntimeError:
-                self._fp16 = False  # this model/driver can't: stay in full precision
+                self._fp16 = False  # this model/driver/torch can't: stay in full precision
         return model.predict(images, threshold=threshold)
 
     def _load(self):

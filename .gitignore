@@ -8,3 +8,4 @@ dist/
 data/
 !tests/data/
 .DS_Store
+.venv-mac/
