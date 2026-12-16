@@ -57,10 +57,15 @@ export async function openLive(root, start = null) {
   const tLive = el('span', { class: 'live-badge', title: 'This source plays live: it can be paused but not seeked' }, el('span', { class: 'live-dot' }), 'LIVE');
   const tWide = el('button', { class: 'btn xs toggle hidden', title: 'Skip camera shots that are not wide court views (stored videos sorted into shots). Restarts the stream.',
     onclick: () => toggleWideOnly() }, icon('scan'), 'Wide shots only');
+  // Slower playback leaves the detector more time per frame: more frames analysed,
+  // fewer lost courts on fast pans. Not offered for live broadcasts and cameras.
+  const SPEEDS = [1, 0.5, 0.25];
+  const tSpeed = el('button', { class: 'btn xs speed hidden', title: 'Playback speed: slower gives the analysis more time per frame (S)',
+    onclick: () => cycleSpeed() }, '1×');
   const tMarks = el('div', { class: 'seek-marks' });
   const tSeek = el('div', { class: 'seek-wrap' }, tSlider, tMarks);
   const tSource = el('div', { class: 'source-slot' });
-  const transportBar = el('div', { class: 'live-transport' }, tPlay, tSource, tLive, tSeek, tTime, tWide);
+  const transportBar = el('div', { class: 'live-transport' }, tPlay, tSource, tLive, tSeek, tTime, tSpeed, tWide);
   tSlider.addEventListener('input', () => { S.scrubbing = true; tTime.textContent = timeText(+tSlider.value, playback()?.duration); });
   tSlider.addEventListener('change', () => { S.scrubbing = false; seekTo(+tSlider.value); });
   root.replaceChildren(el('div', { class: 'replay live' },
@@ -190,6 +195,7 @@ export async function openLive(root, start = null) {
     S.notice = 'Opening…';
     video.srcObject = null; video.removeAttribute('src');
     send({ type: 'stream', every: 1, wide_only: S.widePref, ...payload });
+    if ((S.speed ?? 1) !== 1) send({ type: 'speed', speed: S.speed });
     S.source = { label, kind: 'server', payload, stop: () => send({ type: 'stop_stream' }) };
     S.hasShots = null;
     if (payload.video_id) {
@@ -303,6 +309,17 @@ export async function openLive(root, start = null) {
       video.pause();
     }
   }
+  function setSpeed(x) {
+    S.speed = x;
+    video.defaultPlaybackRate = x;
+    video.playbackRate = x;
+    send({ type: 'speed', speed: x });
+    updateTransport();
+  }
+  function cycleSpeed() {
+    const i = SPEEDS.indexOf(S.speed ?? 1);
+    setSpeed(SPEEDS[(i + 1) % SPEEDS.length]);
+  }
   function seekTo(t) {
     const pb = playback();
     if (!pb || !pb.seekable) return;
@@ -321,6 +338,12 @@ export async function openLive(root, start = null) {
   function updateTransport() {
     const pb = playback();
     transportBar.classList.toggle('hidden', !S.source);
+    tSpeed.classList.toggle('hidden', !pb || !pb.seekable);
+    const speedText = `${S.speed ?? 1}×`;
+    if (tSpeed.textContent !== speedText) {
+      tSpeed.textContent = speedText;
+      tSpeed.classList.toggle('on', (S.speed ?? 1) !== 1);
+    }
     tWide.classList.toggle('hidden', !(S.source?.kind === 'server' && S.source.payload?.video_id));
     const sorted = S.hasShots !== false && S.hasShots !== 'running';
     tWide.classList.toggle('on', S.widePref && sorted);
@@ -385,6 +408,8 @@ export async function openLive(root, start = null) {
       e.preventDefault();
       const pb = playback();
       seekTo((S.scrubbing ? +tSlider.value : pb.t ?? 0) + (e.key === 'ArrowLeft' ? -5 : 5));
+    } else if ((e.key === 's' || e.key === 'S') && playback()?.seekable) {
+      cycleSpeed();
     }
   }
   document.addEventListener('keydown', onKey);

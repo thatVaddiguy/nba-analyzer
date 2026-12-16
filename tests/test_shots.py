@@ -244,3 +244,27 @@ def test_live_plays_past_what_is_sorted_and_picks_up_more(footage, monkeypatch):
         positions = [m["t"] for k, m in msgs if k == "position"]
         assert not any(1.04 < t <= 1.6 for t in positions), positions  # the close-up is skipped
         assert max(positions) > 3.0  # and the unsorted end still plays
+
+
+def test_calibration_tries_use_person_boxes_when_a_detector_is_there(monkeypatch):
+    import numpy as np
+
+    from court_replay.extract import autocal, shots
+
+    seen = []
+    monkeypatch.setattr(shots, "_PEOPLE", [lambda image: np.array([[1.0, 2.0, 3.0, 4.0]])])
+    monkeypatch.setattr(autocal, "auto_calibrate", lambda image, boxes=None, **kw: seen.append((boxes, kw)) or None)
+    frame = np.zeros((72, 128, 3), np.uint8)
+    monkeypatch.setattr(shots, "_floor_share", lambda image: 0.4)
+    s = shots._sort_shot(lambda f: frame, shots.Shot(0, 120), 60.0, 3, True, camera=[0.0, 130.0, 40.0])
+    assert seen and seen[0][0].tolist() == [[1.0, 2.0, 3.0, 4.0]]
+    assert seen[0][1]["camera"] == [0.0, 130.0, 40.0] and s.camera
+
+
+def test_no_person_boxes_without_a_detector(monkeypatch):
+    from court_replay.extract import shots
+
+    monkeypatch.delenv("COURT_REPLAY_INFERENCE", raising=False)
+    monkeypatch.delenv("COURT_REPLAY_SHOT_BOXES", raising=False)
+    monkeypatch.setattr(shots, "_PEOPLE", [])
+    assert shots._people_finder() is None

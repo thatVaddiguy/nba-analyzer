@@ -35,6 +35,9 @@ TRY_EVERY_S = 0.5  # calibration attempts this far apart through a wide shot
 MAX_TRIES = 6  # ... at most this many per shot
 SHOTS_FILE = "shots.json"
 SAVE_EVERY_S = 2.0  # a partial shot list is handed out this often while sorting
+CAMERA_FITS = (3, 6, 12)  # the camera position is worked out (again) at this many calibrated shots
+CAMERA_SCORE = 0.42  # ... from fits scoring at least this
+CAMERA_RMS = 0.02  # ... that agree with it to this share of the picture's width
 
 
 @dataclass
@@ -48,6 +51,7 @@ class Shot:
     homography: list | None = None  # court -> image at `anchor`
     start_homography: list | None = None  # court -> image at `start` (carried back by camera motion)
     tries: int = 0
+    camera: bool = False  # sorted knowing where the camera stands
 
     @property
     def calibrated(self) -> bool:
@@ -66,6 +70,7 @@ class ShotList:
     shots: list[Shot] = field(default_factory=list)
     complete: bool = True  # False while the video is still being sorted
     sorted_until: int | None = None  # frames before this are all sorted (None: all of them)
+    camera: list | None = None  # the main camera's position (court feet, z up), once known
 
     @property
     def sorted_frames(self) -> int:
@@ -125,15 +130,17 @@ class ShotList:
 
     def to_json(self) -> dict:
         return {"fps": self.fps, "n_frames": self.n_frames, "width": self.width, "height": self.height,
-                "complete": self.complete, "sorted_until": self.sorted_until,
+                "complete": self.complete, "sorted_until": self.sorted_until, "camera": self.camera,
                 "summary": self.summary(), "shots": [asdict(s) for s in self.shots]}
 
     @classmethod
     def from_json(cls, data: dict) -> ShotList:
         shots = [Shot(**{k: v for k, v in s.items() if k in Shot.__dataclass_fields__}) for s in data.get("shots", [])]
         until = data.get("sorted_until")
+        cam = data.get("camera")
         return cls(float(data["fps"]), int(data["n_frames"]), int(data.get("width", 0)), int(data.get("height", 0)), shots,
-                   bool(data.get("complete", True)), None if until is None else int(until))
+                   bool(data.get("complete", True)), None if until is None else int(until),
+                   None if cam is None else [float(c) for c in cam])
 
     def save(self, folder: Path) -> Path:
         path = Path(folder) / SHOTS_FILE
@@ -279,8 +286,47 @@ def _carry_back(read, anchor: int, start: int, G: np.ndarray, step: int = 2) -> 
     return G / G[2, 2]
 
 
-def _sort_shot(read, s: Shot, fps: float, samples: int, calibrate: bool) -> Shot:
-    """Sort one shot (wide, close, short) and, if wide, find the court in it."""
+_PEOPLE: list = []  # [finder or None], made once per process
+
+
+def _people_finder():
+    """image -> person boxes for the calibration tries, or None.
+
+    Players standing on the lines are the main thing that hides them from the
+    court search. Boxes cost a detector pass per try, so they are used when a
+    detector service is already running (COURT_REPLAY_INFERENCE), or when
+    COURT_REPLAY_SHOT_BOXES=1; COURT_REPLAY_SHOT_BOXES=0 turns them off.
+    """
+    import os
+
+    if _PEOPLE:
+        return _PEOPLE[0]
+    flag = (os.environ.get("COURT_REPLAY_SHOT_BOXES") or "auto").lower()
+    finder = None
+    if flag in ("1", "true", "yes", "on") or (flag == "auto" and os.environ.get("COURT_REPLAY_INFERENCE")):
+        try:
+            from ..inference.service import shared_detector
+
+            det = shared_detector("nano")
+
+            def finder(image):
+                try:
+                    df = det.detect([(0, image)])
+                except Exception:  # noqa: BLE001 - no boxes is the old behaviour, not a failure
+                    return None
+                return df.loc[df.cls == "person", ["x1", "y1", "x2", "y2"]].to_numpy()
+        except Exception:  # noqa: BLE001
+            finder = None
+    _PEOPLE.append(finder)
+    return finder
+
+
+def _sort_shot(read, s: Shot, fps: float, samples: int, calibrate: bool, camera=None) -> Shot:
+    """Sort one shot (wide, close, short) and, if wide, find the court in it.
+
+    `camera` is the main camera's position when it is known: the search is
+    then for where it points and its zoom only.
+    """
     from .autocal import auto_calibrate
 
     seconds = (s.end - s.start) / fps
@@ -302,11 +348,14 @@ def _sort_shot(read, s: Shot, fps: float, samples: int, calibrate: bool) -> Shot
         tries = [tries[int(round(i))] for i in np.linspace(0, len(tries) - 1, MAX_TRIES)]
     for f in tries:
         s.tries += 1
-        fit = auto_calibrate(read(f))
+        image = read(f)
+        people = _people_finder()
+        fit = auto_calibrate(image, None if people is None else people(image), camera=camera)
         if fit is not None:
             s.anchor, s.score = int(f), round(float(fit.score), 3)
             s.homography = np.round(fit.H, 10).tolist()
             break
+    s.camera = camera is not None
     if s.kind == "unknown":
         s.kind = "wide" if s.calibrated else "unknown"
     if s.calibrated:
@@ -383,9 +432,10 @@ class _Workers:
             raise RuntimeError(reply["error"])
         return reply
 
-    def submit(self, path: Path, start: int, end: int, fps: float, samples: int, calibrate: bool):
+    def submit(self, path: Path, start: int, end: int, fps: float, samples: int, calibrate: bool, camera=None):
         return self.pool.submit(self._run, {"path": str(path), "start": start, "end": end, "fps": fps,
-                                            "samples": samples, "calibrate": calibrate})
+                                            "samples": samples, "calibrate": calibrate,
+                                            "camera": None if camera is None else list(camera)})
 
     def close(self, kill: bool = False) -> None:
         self.pool.shutdown(wait=not kill, cancel_futures=kill)
@@ -422,12 +472,35 @@ def _worker_main() -> None:
                 for old in readers.values():
                     old.close()
                 readers = {r["path"]: _Reader(Path(r["path"]))}
-            shot = _sort_shot(readers[r["path"]], Shot(r["start"], r["end"]), r["fps"], r["samples"], r["calibrate"])
+            shot = _sort_shot(readers[r["path"]], Shot(r["start"], r["end"]), r["fps"], r["samples"], r["calibrate"],
+                              r.get("camera"))
             reply = asdict(shot)
         except Exception:  # noqa: BLE001 - reported to the parent
             reply = {"error": traceback.format_exc(limit=5)}
         out.write(json.dumps(reply) + "\n")
         out.flush()
+
+
+def estimate_camera(shots: ShotList) -> list | None:
+    """The main camera's position from the shots calibrated so far, or None.
+
+    Every wide shot of a broadcast comes from the same main camera, so where
+    it stands is one answer for the whole video: worked out from a few good
+    fits, it narrows the search on every other shot to pan, tilt and zoom.
+    """
+    from .autocal import camera_position
+
+    good = sorted((s for s in shots.shots if s.calibrated and (s.score or 0) >= CAMERA_SCORE),
+                  key=lambda s: -(s.score or 0))[: CAMERA_FITS[-1]]
+    if len(good) < CAMERA_FITS[0] or not shots.width:
+        return None
+    found = camera_position([np.asarray(s.homography, float) for s in good], (shots.width, shots.height))
+    if found is None:
+        return None
+    position, rms = found
+    if sum(r <= CAMERA_RMS * shots.width for r in rms) < CAMERA_FITS[0]:
+        return None  # the fits don't agree on one camera
+    return [float(c) for c in position]
 
 
 def shot_workers() -> int:
@@ -461,7 +534,7 @@ def analyse(path: Path, progress: Callable[[float, str], None] = _progress_noop,
     pool = _Workers(workers) if workers > 1 else None
     local = _Reader(path)  # sorts here when there are no workers, or one fails
     futures: dict = {}  # future -> index in out.shots
-    state = {"scanned": 0.0, "saved": 0.0}
+    state = {"scanned": 0.0, "saved": 0.0, "fits": 0}
 
     def note(fraction: float | None = None):
         done = sum(s.kind != "pending" for s in out.shots)
@@ -482,6 +555,13 @@ def analyse(path: Path, progress: Callable[[float, str], None] = _progress_noop,
             state["saved"] = time.monotonic()
             on_update(out)
 
+    def sort(i: int):
+        a, b = out.shots[i].start, out.shots[i].end
+        if pool is not None:
+            futures[pool.submit(path, a, b, fps, samples, calibrate, out.camera)] = i
+        else:
+            out.shots[i] = _sort_shot(local, Shot(a, b), fps, samples, calibrate, out.camera)
+
     def collect():
         for fut in [f for f in futures if f.done()]:
             i = futures.pop(fut)
@@ -489,28 +569,37 @@ def analyse(path: Path, progress: Callable[[float, str], None] = _progress_noop,
                 out.shots[i] = Shot(**fut.result())
             except Exception:  # noqa: BLE001 - a worker failed: sort this shot here instead
                 a, b = out.shots[i].start, out.shots[i].end
-                out.shots[i] = _sort_shot(local, Shot(a, b), fps, samples, calibrate)
+                out.shots[i] = _sort_shot(local, Shot(a, b), fps, samples, calibrate, out.camera)
+        fits = sum(s.calibrated and (s.score or 0) >= CAMERA_SCORE for s in out.shots)
+        if calibrate and fits != state["fits"] and fits in CAMERA_FITS:
+            state["fits"] = fits
+            out.camera = estimate_camera(out) or out.camera
 
     def on_shot(a: int, b: int):
         out.shots.append(Shot(a, b, "pending"))
         out.n_frames = b
-        i = len(out.shots) - 1
-        if pool is not None:
-            futures[pool.submit(path, a, b, fps, samples, calibrate)] = i
-        else:
-            out.shots[i] = _sort_shot(local, Shot(a, b), fps, samples, calibrate)
+        sort(len(out.shots) - 1)
         collect()
         note()
 
-    try:
-        scanned = _scan_cuts(path, on_shot, lambda f, m: note(f), poll=lambda: (collect(), note()))
-        out.n_frames = scanned["n_frames"]
-        state["scanned"] = 1.0
+    def wait():
         while futures:
             time.sleep(0.2)
             collect()
             note()
         collect()
+
+    try:
+        scanned = _scan_cuts(path, on_shot, lambda f, m: note(f), poll=lambda: (collect(), note()))
+        out.n_frames = scanned["n_frames"]
+        state["scanned"] = 1.0
+        wait()
+        if calibrate and out.camera is not None:
+            # Shots sorted before the camera was known get a second look with it.
+            for i, s in enumerate(out.shots):
+                if s.kind in ("wide", "unknown") and not s.calibrated and not s.camera:
+                    sort(i)
+            wait()
     except BaseException:
         if pool is not None:
             pool.close(kill=True)

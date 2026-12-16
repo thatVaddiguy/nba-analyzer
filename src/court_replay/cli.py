@@ -79,6 +79,13 @@ def main(argv: list[str] | None = None) -> int:
                     help="also time N frames through the detector (needs the extract extra)")
     dv.add_argument("--detector", default="nano")
 
+    bc = sub.add_parser("bench-calib", help="auto-calibration against hand-labelled broadcast stills (error in feet)")
+    bc.add_argument("--data", type=Path, help="ground-truth folder (default: tests/data/calib_gt)")
+    bc.add_argument("--camera", help="known camera position x,y,z in court feet (search pan, tilt and zoom only)")
+    bc.add_argument("--thorough", action="store_true", help="also optimise every search seed (slower)")
+    bc.add_argument("--frames", nargs="*", help="only these stills")
+    bc.add_argument("--json", action="store_true", help="print the results as JSON")
+
     args = p.parse_args(argv)
     clips = data_dir() / "clips"
     if args.cmd == "demo":
@@ -134,6 +141,15 @@ def main(argv: list[str] | None = None) -> int:
         queues = [Queue(name.strip(), connection=conn) for name in args.queues.split(",") if name.strip()]
         print(f"worker on {', '.join(q.name for q in queues)}", file=sys.stderr)
         Worker(queues, connection=conn).work(burst=args.burst)
+    elif args.cmd == "bench-calib":
+        from .extract import bench
+
+        kw = {"thorough": True} if args.thorough else {}
+        if args.camera:
+            kw["camera"] = tuple(float(c) for c in args.camera.split(","))
+        res = bench.run(bench.auto(**kw), args.data or bench.DEFAULT_DATA, args.frames,
+                        lambda i, n, name: print(f"[{i + 1}/{n}] {name}", file=sys.stderr))
+        print(json.dumps(res.as_dict(), indent=2) if args.json else bench.format_summary(res))
     elif args.cmd == "device":
         from .inference.service import device_info
 

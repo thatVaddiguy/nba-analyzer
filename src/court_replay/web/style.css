@@ -667,6 +667,7 @@ details.settings summary:hover { background: var(--surface-2); }
 .live-transport .play { width: 36px; height: 36px; margin: 0; }
 .live-transport .play:disabled { opacity: .45; cursor: not-allowed; }
 .live-transport .time { margin: 0; min-width: 84px; }
+.live-transport .speed { min-width: 44px; font-variant-numeric: tabular-nums; }
 .live-badge { display: inline-flex; align-items: center; gap: 7px; height: 24px; padding: 0 10px; border-radius: var(--r-full); background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.4); color: #ff9b9b; font-size: var(--fs-2xs); font-weight: 750; letter-spacing: .08em; }
 input.seek { flex: 1; min-width: 80px; height: 20px; appearance: none; -webkit-appearance: none; background: transparent; cursor: pointer; --pct: 0%; }
 input.seek::-webkit-slider-runnable-track { height: 6px; border-radius: 3px; background: linear-gradient(90deg, var(--accent) var(--pct), var(--surface-3) var(--pct)); }
