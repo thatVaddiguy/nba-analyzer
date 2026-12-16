@@ -1,10 +1,10 @@
 // Live overlay: stream frames (camera, screen/tab share, video file or a
 // server-side stream URL) to the server and draw tracking + stats on top.
 
-import { applyH, fitHomography, inv3 } from './calibrate.js';
+import { applyH, fitHomography, inv3, landmarkPicker } from './calibrate.js';
 import { courtLines } from './court.js';
 import { convexHull, pointSegmentDistance } from './model.js';
-import { api, el, modal, rgba, toast } from './util.js';
+import { api, brand, el, fmtTime, icon, menu, menuButton, modal, reanchorMenu, rgba, toast } from './util.js';
 import { fmtBytes, startDownload, waitForJob, YT_RE } from './videos.js';
 
 const PROC_W = 960; // frames are sent at this width; calibration uses the same pixels
@@ -19,7 +19,11 @@ export async function openLive(root, start = null) {
     procW: PROC_W, procH: 540, calibrating: false, calPoints: {}, calActive: landmarks[0]?.name, calImage: null,
     recording: false, selected: null, serverStream: false, streamBitmap: null, bitmapP: Promise.resolve(), notice: '', onPaused: null,
     show: { boxes: true, labels: 'speed', lines: true, rings: true, lanes: false, trails: true, radar: true, hull: false },
-    trails: new Map(), auto: caps.autocal !== false,
+    trails: new Map(), auto: caps.autocal !== false, calOpen: new Set(),
+    // Playback: `pos` is the server's last position message (server streams);
+    // `userPaused` is the viewer's pause (calibration pauses on its own too).
+    pos: null, userPaused: false, scrubbing: false, wideOnly: false, shotMarks: [], marksDirty: false, resumeAt: null,
+    widePref: localStorage.getItem('cr.liveWideOnly') !== '0',
   };
   let alive = true;
 
@@ -29,15 +33,40 @@ export async function openLive(root, start = null) {
   const overlay = el('canvas', { class: 'live-overlay' });
   const radar = el('canvas', { class: 'radar', width: 280, height: 160 });
   const banner = el('div', { class: 'live-banner' });
-  const stage = el('div', { class: 'live-stage' }, video, view, overlay, radar, banner);
+  const SOURCES = [
+    ['camera', 'Camera', 'A webcam or capture card', () => camera()],
+    ['monitor', 'Screen / tab', 'Share a tab or window playing a game', () => screen()],
+    ['file-video-camera', 'Video file', 'Play a local file in real time', () => file()],
+    ['tv-minimal-play', 'YouTube', 'Download & keep, or stream a link', () => youtubeDialog()],
+    ['hard-drive', 'Stored video', 'YouTube downloads and uploads', () => storedDialog()],
+    ['link', 'Stream URL', 'RTSP / RTMP / HLS read by the server', () => streamUrl()],
+  ];
+  const sourceItems = () => SOURCES.map(([ic, label, hint, fn]) => ({ icon: ic, label, hint, onClick: fn }));
+  const picker = el('div', { class: 'source-picker' },
+    el('div', { class: 'sp-head' }, el('h2', {}, 'Choose a source'), el('p', {}, 'Track players and the ball on top of any picture, then calibrate once on a wide shot.')),
+    el('div', { class: 'sp-grid' }, SOURCES.map(([ic, label, hint, fn]) => el('button', { class: 'sp-card', onclick: fn }, el('span', { class: 'sp-icon' }, icon(ic)), el('b', {}, label), el('small', {}, hint)))));
+  const stage = el('div', { class: 'live-stage' }, video, view, overlay, radar, banner, picker);
   const side = el('aside', { class: 'side live-side' });
   const controls = el('div', { class: 'controls live-controls' });
+  // Playback transport: play/pause, seek slider (or LIVE badge), time.
+  const tPlay = el('button', { class: 'play', title: 'Play / pause (Space)', 'aria-label': 'Pause', onclick: () => togglePause() }, icon('pause'));
+  const tSlider = el('input', { type: 'range', class: 'seek', min: 0, max: 1, step: 0.01, value: 0, 'aria-label': 'Seek' });
+  const tTime = el('span', { class: 'time' });
+  const tLive = el('span', { class: 'live-badge', title: 'This source plays live: it can be paused but not seeked' }, el('span', { class: 'live-dot' }), 'LIVE');
+  const tWide = el('button', { class: 'btn xs toggle hidden', title: 'Skip camera shots that are not wide court views (stored videos sorted into shots). Restarts the stream.',
+    onclick: () => toggleWideOnly() }, icon('scan'), 'Wide shots only');
+  const tMarks = el('div', { class: 'seek-marks' });
+  const tSeek = el('div', { class: 'seek-wrap' }, tSlider, tMarks);
+  const tSource = el('div', { class: 'source-slot' });
+  const transportBar = el('div', { class: 'live-transport' }, tPlay, tSource, tLive, tSeek, tTime, tWide);
+  tSlider.addEventListener('input', () => { S.scrubbing = true; tTime.textContent = timeText(+tSlider.value, playback()?.duration); });
+  tSlider.addEventListener('change', () => { S.scrubbing = false; seekTo(+tSlider.value); });
   root.replaceChildren(el('div', { class: 'replay live' },
     el('header', { class: 'topbar' },
-      el('a', { class: 'brand', href: '#/' }, el('span', { class: 'logo' }, '◉'), 'court-replay'),
-      el('div', { class: 'clip-title' }, 'Live overlay'),
+      brand(),
+      el('nav', { class: 'crumbs', 'aria-label': 'Breadcrumb' }, el('a', { href: '#/' }, 'Library'), icon('chevron-right'), el('span', { class: 'clip-title' }, 'Live overlay')),
       el('div', { class: 'top-actions' }, el('span', { class: 'status-dot', id: 'live-status' }, 'offline'))),
-    el('div', { class: 'replay-body' }, el('div', { class: 'replay-main' }, stage, controls), side)));
+    el('div', { class: 'replay-body' }, el('div', { class: 'replay-main' }, stage, el('div', { class: 'deck' }, transportBar, controls)), side)));
   const proc = document.createElement('canvas');
   const pctx = proc.getContext('2d');
 
@@ -71,7 +100,7 @@ export async function openLive(root, start = null) {
         updateTrails(msg);
         if (msg.recalibrated) {
           const why = { start: 'Court found', cut: 'Camera cut: court found again', check: 'Court re-checked' }[msg.recalibrated.after] || 'Court found';
-          if (msg.recalibrated.after !== 'check') toast(`${why} automatically (score ${msg.recalibrated.score.toFixed(2)})`, 'ok', 2500);
+          if (msg.recalibrated.after !== 'check' && msg.recalibrated.after !== 'shot') toast(`${why} automatically (score ${msg.recalibrated.score.toFixed(2)})`, 'ok', 2500);
         }
         renderSide();
       } else if (msg.type === 'error') {
@@ -83,6 +112,12 @@ export async function openLive(root, start = null) {
         if (S.source) S.source.label = msg.title.length > 40 ? `${msg.title.slice(0, 38)}…` : msg.title;
         S.notice = msg.is_live ? 'Connecting to the live stream…' : 'Starting playback…';
         renderControls();
+      } else if (msg.type === 'position') {
+        S.pos = msg;
+        if (S.resumeAt !== null && msg.seekable) { const t = S.resumeAt; S.resumeAt = null; if (t > 1) seekTo(t); }
+      } else if (msg.type === 'shot') {
+        if (msg.kind === 'wide') S.wideOnly = true;
+        if (Number.isFinite(msg.start) && !S.shotMarks.some((m) => Math.abs(m.start - msg.start) < 0.05)) { S.shotMarks.push({ start: msg.start, end: msg.end, kind: msg.kind }); S.marksDirty = true; }
       } else if (msg.type === 'paused') {
         S.bitmapP.then(() => { const f = S.onPaused; S.onPaused = null; if (f) f(); });
       } else if (msg.type === 'autocalibrate') {
@@ -114,7 +149,7 @@ export async function openLive(root, start = null) {
     video.srcObject = stream;
     video.src = '';
     await video.play().catch(() => {});
-    S.source = { label, stop: () => stream.getTracks().forEach((t) => t.stop()) };
+    S.source = { label, kind: 'live', stop: () => stream.getTracks().forEach((t) => t.stop()) };
     connect();
     renderControls();
   }
@@ -135,7 +170,7 @@ export async function openLive(root, start = null) {
       video.src = URL.createObjectURL(f);
       video.loop = true;
       await video.play().catch(() => {});
-      S.source = { label: f.name, stop: () => { video.pause(); URL.revokeObjectURL(video.src); } };
+      S.source = { label: f.name, kind: 'file', stop: () => { video.pause(); URL.revokeObjectURL(video.src); } };
       connect();
       renderControls();
     };
@@ -146,8 +181,8 @@ export async function openLive(root, start = null) {
     S.serverStream = true;
     S.notice = 'Opening…';
     video.srcObject = null; video.removeAttribute('src');
-    send({ type: 'stream', every: 1, ...payload });
-    S.source = { label, stop: () => send({ type: 'stop_stream' }) };
+    send({ type: 'stream', every: 1, wide_only: S.widePref, ...payload });
+    S.source = { label, kind: 'server', payload, stop: () => send({ type: 'stop_stream' }) };
     renderControls(); renderSide();
   }
   function streamUrl() {
@@ -166,8 +201,8 @@ export async function openLive(root, start = null) {
         el('img', { src: `/api/videos/${encodeURIComponent(v.id)}/frame/0.jpg`, alt: '' })),
       el('div', { class: 'vp-info' }, el('div', { class: 'vp-title' }, v.filename || v.id),
         el('small', {}, `${v.source === 'youtube' ? 'YouTube' : 'Upload'} · ${v.height}p · ${fmtBytes(v.size_bytes)}`),
-        el('div', { class: 'vp-actions' }, el('button', { class: 'btn small primary', onclick: () => { close(); playStored(v.id, v.filename); } }, '▶ Play with overlay'))))))
-      : el('p', { class: 'note' }, 'No stored videos yet. Paste a YouTube link with “▶ YouTube”, or upload footage from the library.'));
+        el('div', { class: 'vp-actions' }, el('button', { class: 'btn xs primary', onclick: () => { close(); playStored(v.id, v.filename); } }, icon('play'), 'Play with overlay'))))))
+      : el('p', { class: 'note' }, 'No stored videos yet. Paste a YouTube link with “YouTube”, or upload footage from the library.'));
   }
   function youtubeDialog(initial = '') {
     const input = el('input', { type: 'url', class: 'vp-input', placeholder: 'https://www.youtube.com/watch?v=…', value: initial });
@@ -176,7 +211,7 @@ export async function openLive(root, start = null) {
       input,
       el('p', { class: 'note' }, 'Download & keep saves the video on this server (listed under Videos in the library, delete it there any time) and plays it with the overlay. Stream plays it without saving, which is the only option for a live broadcast. Only use footage you have the rights to.')),
     [el('button', { class: 'btn ghost', onclick: () => { const u = ok(); if (u) { close(); serverStream({ url: u }, 'YouTube'); } } }, 'Stream without saving'),
-      el('button', { class: 'btn primary', onclick: () => { const u = ok(); if (u) { close(); downloadThenPlay(u); } } }, '⤓ Download & keep')]);
+      el('button', { class: 'btn primary', onclick: () => { const u = ok(); if (u) { close(); downloadThenPlay(u); } } }, icon('download'), 'Download & keep')]);
     setTimeout(() => input.focus(), 0);
   }
   async function downloadThenPlay(url) {
@@ -197,12 +232,123 @@ export async function openLive(root, start = null) {
   function stopSource() {
     if (S.source) S.source.stop();
     S.source = null; S.streamBitmap = null; S.result = null; S.notice = ''; S.onPaused = null; S.paused = false;
+    S.pos = null; S.userPaused = false; S.scrubbing = false; S.wideOnly = false; S.shotMarks = []; S.marksDirty = true; S.resumeAt = null;
   }
+  function toggleWideOnly() {
+    S.widePref = !S.widePref;
+    localStorage.setItem('cr.liveWideOnly', S.widePref ? '1' : '0');
+    if (S.source?.kind === 'server' && S.source.payload) {
+      const { payload, label } = S.source;
+      const at = S.pos?.t ?? null;
+      serverStream(payload, label);
+      S.resumeAt = at; // pick up where it was once the new stream reports its position
+      renderControls();
+    }
+  }
+
+  // ------------------------------------------------------------ playback
+  /** { t, duration, seekable, paused } for the current source, or null. */
+  function playback() {
+    const src = S.source;
+    if (!src || src.label === 'downloading…') return null;
+    if (src.kind === 'server') {
+      const p = S.pos;
+      return { t: p ? p.t : null, duration: p && p.seekable ? p.duration : null, seekable: !!(p && p.seekable), paused: S.paused, known: !!p };
+    }
+    const d = video.duration;
+    const seekable = src.kind === 'file' && Number.isFinite(d) && d > 0;
+    return { t: src.kind === 'file' ? video.currentTime : null, duration: seekable ? d : null, seekable, paused: video.paused, known: true };
+  }
+  function timeText(t, d) {
+    if (t === null || t === undefined || !Number.isFinite(t)) return '';
+    const f = (x) => fmtTime(x).replace(/\.\d$/, '');
+    return d ? `${f(t)} / ${f(d)}` : f(t);
+  }
+  function togglePause() {
+    const pb = playback();
+    if (!pb || S.calibrating) return;
+    if (S.source.kind === 'server') {
+      S.userPaused = !S.paused;
+      S.paused = S.userPaused;
+      send({ type: S.paused ? 'pause' : 'resume' });
+      if (S.pos) S.pos = { ...S.pos, paused: S.paused };
+    } else if (video.paused) {
+      video.play().catch(() => {});
+    } else {
+      // Freezes the picture (a camera keeps its last frame); no frames are sent while paused.
+      video.pause();
+    }
+  }
+  function seekTo(t) {
+    const pb = playback();
+    if (!pb || !pb.seekable) return;
+    t = Math.max(0, Math.min(pb.duration ?? t, t));
+    S.trails.clear();
+    if (S.source.kind === 'server') {
+      send({ type: 'seek', t });
+      S.pos = { ...S.pos, t };
+    } else {
+      video.currentTime = t;
+      // The server sees the jump as a cut and re-finds the court by itself.
+      send({ type: 'seek_hint' });
+    }
+  }
+  let lastT = { paused: null, mode: null, max: null };
+  function updateTransport() {
+    const pb = playback();
+    transportBar.classList.toggle('hidden', !S.source);
+    tWide.classList.toggle('hidden', !(S.source?.kind === 'server' && S.source.payload?.video_id));
+    tWide.classList.toggle('on', S.widePref);
+    tWide.setAttribute('aria-pressed', String(S.widePref));
+    if (S.marksDirty || (pb && pb.duration !== lastT.marksFor)) {
+      S.marksDirty = false; lastT.marksFor = pb?.duration;
+      tMarks.replaceChildren(...(pb?.duration ? S.shotMarks.filter((m) => m.start > 0.05).map((m) => el('span', {
+        class: `seek-mark ${m.kind || ''}`, title: `${m.kind || 'Shot'} shot from ${fmtTime(m.start)}`, style: { left: `calc(7px + (100% - 14px) * ${Math.min(1, m.start / pb.duration)})` } })) : []));
+    }
+    const paused = pb ? pb.paused : false;
+    if (paused !== lastT.paused) {
+      lastT.paused = paused;
+      tPlay.replaceChildren(icon(paused ? 'play' : 'pause'));
+      tPlay.classList.toggle('playing', !paused);
+      tPlay.setAttribute('aria-label', paused ? 'Play' : 'Pause');
+    }
+    tPlay.disabled = !pb || S.calibrating;
+    const mode = !pb || !pb.known ? 'none' : pb.seekable ? 'seek' : 'live';
+    if (mode !== lastT.mode) {
+      lastT.mode = mode;
+      tSeek.classList.toggle('hidden', mode !== 'seek');
+      tLive.classList.toggle('hidden', mode !== 'live');
+    }
+    if (mode === 'seek') {
+      if (pb.duration !== lastT.max) { lastT.max = pb.duration; tSlider.max = pb.duration; }
+      if (!S.scrubbing) {
+        tSlider.value = pb.t ?? 0;
+        tSlider.style.setProperty('--pct', `${(100 * (pb.t ?? 0)) / pb.duration}%`);
+      } else tSlider.style.setProperty('--pct', `${(100 * +tSlider.value) / pb.duration}%`);
+    }
+    if (!S.scrubbing) tTime.textContent = mode === 'none' ? '' : timeText(pb.t, pb.duration);
+  }
+  function onKey(e) {
+    if (e.target.matches('input:not([type=range]), select, textarea') || e.ctrlKey || e.metaKey || e.altKey) return;
+    if (document.querySelector('.modal-wrap')) return;
+    if (e.key === ' ') {
+      e.preventDefault();
+      // A focused button would otherwise also be clicked by the Space key.
+      if (document.activeElement?.tagName === 'BUTTON') document.activeElement.blur();
+      togglePause();
+    } else if ((e.key === 'ArrowLeft' || e.key === 'ArrowRight') && playback()?.seekable && e.target !== tSlider) {
+      e.preventDefault();
+      const pb = playback();
+      seekTo((S.scrubbing ? +tSlider.value : pb.t ?? 0) + (e.key === 'ArrowLeft' ? -5 : 5));
+    }
+  }
+  document.addEventListener('keydown', onKey);
 
   // ------------------------------------------------------------ frame loop
   function pumpFrame() {
     if (S.serverStream || !S.source || S.calibrating || S.waiting) return;
     if (!S.ws || S.ws.readyState !== 1 || video.readyState < 2 || !video.videoWidth) return;
+    if (video.paused || video.seeking) return; // paused: keep the last frame and overlay
     S.procW = Math.min(PROC_W, video.videoWidth);
     S.procH = Math.round((video.videoHeight / video.videoWidth) * S.procW);
     proc.width = S.procW; proc.height = S.procH;
@@ -223,6 +369,7 @@ export async function openLive(root, start = null) {
   function frame() {
     if (!alive) return;
     pumpFrame();
+    updateTransport();
     const dpr = window.devicePixelRatio || 1;
     const { s, ox, oy, W, H } = rect();
     for (const c of [overlay, view]) {
@@ -240,7 +387,8 @@ export async function openLive(root, start = null) {
     if (S.calibrating) drawCalibration(s, ox, oy);
     else if (S.result) drawOverlay(s, ox, oy);
     drawRadar();
-    banner.textContent = S.notice && !S.calibrating ? S.notice : !S.source ? 'Pick a source below to start.' : S.calibrating ? 'Calibrating: pick a landmark on the right, click it in the picture. 4+ points, spread out.' :
+    picker.classList.toggle('hidden', !!S.source);
+    banner.textContent = S.notice && !S.calibrating ? S.notice : !S.source ? '' : S.calibrating ? 'Calibrating: pick a landmark on the right, click it in the picture. 4+ points, spread out.' :
       S.result && !S.result.calibrated && S.auto ? 'Looking for the court lines… (or press “Calibrate” to click them)' :
       S.result && !S.result.calibrated ? 'Detecting. Press “Calibrate” to map the picture onto the court and turn on tracking and stats.' : '';
     banner.classList.toggle('hidden', !banner.textContent);
@@ -491,7 +639,7 @@ export async function openLive(root, start = null) {
   function applyCalibration() {
     if (!calFit()) { toast('Place at least 4 floor landmarks first', 'error'); return; }
     send({ type: 'calibrate', points: S.calPoints, width: S.calSize[0], height: S.calSize[1] });
-    if (S.serverStream) { S.paused = false; send({ type: 'resume' }); }
+    if (S.serverStream && !S.userPaused) { S.paused = false; send({ type: 'resume' }); }
     // Anchor the server's camera-motion tracking on the exact frozen frame
     // (server-side streams anchor on their next frame instead).
     if (!S.serverStream) {
@@ -505,34 +653,45 @@ export async function openLive(root, start = null) {
   }
 
   // -------------------------------------------------------------- panels
+  const LAYERS = [['boxes', 'Boxes'], ['lines', 'Court lines'], ['rings', 'Floor rings'], ['trails', 'Trails'], ['lanes', 'Pass lanes'], ['hull', 'Spacing'], ['radar', 'Radar']];
+  function layerItems() {
+    return [
+      { heading: 'Overlay layers' },
+      ...LAYERS.map(([key, label]) => ({ label, checked: !!S.show[key], onClick: () => { S.show[key] = !S.show[key]; renderControls(); } })),
+      { sep: true },
+      { label: 'Labels', value: S.show.labels, options: ['speed', 'dist', 'id', 'off'].map((v) => [v, v]), onPick: (v) => { S.show.labels = v; renderControls(); } },
+    ];
+  }
   function renderControls() {
-    const chip = (label, key, cycle) => el('button', {
-      class: `chip ${cycle ? (S.show[key] !== 'off' ? 'on' : '') : S.show[key] ? 'on' : ''}`,
-      onclick: () => { S.show[key] = cycle ? cycle[(cycle.indexOf(S.show[key]) + 1) % cycle.length] : !S.show[key]; renderControls(); },
-    }, cycle ? `${label}: ${S.show[key]}` : label);
+    const nOn = LAYERS.filter(([k]) => S.show[k]).length + (S.show.labels !== 'off' ? 1 : 0);
+    const layersBtn = el('button', { class: 'btn sm has-menu', title: 'Overlay layers', 'aria-haspopup': 'menu',
+      onclick: (e) => menu(layersBtn, layerItems, { key: 'live-layers', align: 'end', focus: e.detail === 0 }) },
+    icon('layers'), el('span', {}, 'Layers'), el('span', { class: 'count' }, nOn), icon('chevron-down', { class: 'caret' }));
+    const moreBtn = el('button', { class: 'icon-btn', title: 'More actions', 'aria-label': 'More actions', 'aria-haspopup': 'menu',
+      onclick: (e) => menu(moreBtn, [
+        { icon: 'refresh-ccw', label: 'Reset stats', hint: 'Possession, passes and distances start again', onClick: () => send({ type: 'reset' }) },
+      ], { key: 'live-more', align: 'end', focus: e.detail === 0 }) }, icon('ellipsis'));
+    tSource.replaceChildren(S.source ? el('span', { class: 'source-pill', title: S.source.label }, icon(S.source.kind === 'file' ? 'file-video-camera' : S.source.kind === 'server' ? 'hard-drive' : 'radio'),
+      el('span', { class: 'sp-label' }, S.source.label),
+      el('button', { class: 'icon-btn small', title: `Stop (${S.source.label})`, 'aria-label': 'Stop source', onclick: () => { stopSource(); renderControls(); } }, icon('square'))) : '');
     controls.replaceChildren(
       el('div', { class: 'transport' },
-        el('button', { class: 'btn', onclick: camera }, '📷 Camera'),
-        el('button', { class: 'btn', onclick: screen, title: 'Share a browser tab or window playing a live game' }, '🖥 Screen / tab'),
-        el('button', { class: 'btn', onclick: file }, '🎞 Video file'),
-        el('button', { class: 'btn', onclick: () => youtubeDialog(), title: 'Download a YouTube video (or stream it) and overlay it' }, '▶ YouTube'),
-        el('button', { class: 'btn', onclick: storedDialog, title: 'Videos stored on the server (YouTube downloads and uploads)' }, '▤ Stored video'),
-        el('button', { class: 'btn', onclick: streamUrl, title: 'RTSP / RTMP / HLS / HTTP stream read by the server' }, '🔗 Stream URL'),
-        S.source ? el('button', { class: 'btn ghost', onclick: () => { stopSource(); renderControls(); } }, `■ Stop (${S.source.label})`) : null,
-        el('span', { class: 'sep' }),
-        S.calibrating ? el('button', { class: 'btn primary', onclick: applyCalibration }, '✓ Apply calibration') :
-          el('button', { class: 'btn primary', onclick: startCalibration, disabled: !S.source }, '⌖ Calibrate'),
+        menuButton({ label: S.source ? 'Source' : 'Choose source', iconName: 'radio', cls: `btn sm ${S.source ? '' : 'primary'}`, key: 'live-source', items: sourceItems, title: 'Camera, screen share, video file, YouTube, stored video or stream URL' }),
+        el('span', { class: 'grow' }),
+        S.calibrating ? el('button', { class: 'btn ghost sm', onclick: () => { S.calibrating = false; if (S.serverStream && S.paused && !S.userPaused) { S.paused = false; send({ type: 'resume' }); } renderControls(); renderSide(); } }, 'Cancel') : null,
+        S.calibrating ? el('button', { class: 'btn primary sm', onclick: applyCalibration }, icon('check'), 'Apply calibration') :
+          el('button', { class: `btn sm ${S.source ? 'primary' : ''}`, onclick: startCalibration, disabled: !S.source }, icon('crosshair'), 'Calibrate'),
         caps.autocal ? el('button', {
-          class: `btn ${S.auto ? 'on' : ''}`, onclick: () => send({ type: 'autocalibrate', on: !S.auto }),
+          class: `btn sm toggle ${S.auto ? 'on' : ''}`, onclick: () => send({ type: 'autocalibrate', on: !S.auto }), 'aria-pressed': String(!!S.auto),
           title: 'Find the court lines automatically at the start, after camera cuts and every few seconds. A hand calibration still wins.',
-        }, S.auto ? '✨ Auto court: on' : '✨ Auto court: off') : null,
-        S.calibrating ? el('button', { class: 'btn ghost', onclick: () => { S.calibrating = false; if (S.serverStream && S.paused) { S.paused = false; send({ type: 'resume' }); } renderControls(); renderSide(); } }, 'Cancel') : null,
-        el('button', { class: `btn ${S.recording ? 'recording' : ''}`, disabled: !S.source, onclick: () => send({ type: 'record', on: !S.recording }), title: 'Record tracking for the replay viewer' }, S.recording ? '■ Recording' : '● Record'),
-        el('button', { class: 'btn', onclick: () => send({ type: 'save', title: `Live ${new Date().toLocaleString()}` }), title: 'Save what was recorded as a clip' }, '💾 Save clip'),
-        el('button', { class: 'btn ghost', onclick: () => send({ type: 'reset' }) }, '↺ Reset stats')),
-      el('div', { class: 'layers' },
-        chip('Boxes', 'boxes'), chip('Labels', 'labels', ['speed', 'dist', 'id', 'off']), chip('Court lines', 'lines'), chip('Floor rings', 'rings'),
-        chip('Trails', 'trails'), chip('Pass lanes', 'lanes'), chip('Spacing', 'hull'), chip('Radar', 'radar')));
+        }, icon('sparkles'), S.auto ? 'Auto court: on' : 'Auto court: off') : null,
+        S.calibrating ? null : el('span', { class: 'vsep' }),
+        el('button', { class: `btn sm ${S.recording ? 'recording' : ''}`, disabled: !S.source, onclick: () => send({ type: 'record', on: !S.recording }), title: 'Record tracking for the replay viewer' }, icon(S.recording ? 'square' : 'circle-dot'), S.recording ? 'Recording' : 'Record'),
+        el('button', { class: 'btn sm', onclick: () => send({ type: 'save', title: `Live ${new Date().toLocaleString()}` }), title: 'Save what was recorded as a clip' }, icon('save'), 'Save clip'),
+        S.calibrating ? null : el('span', { class: 'vsep' }),
+        layersBtn,
+        moreBtn));
+    reanchorMenu('live-layers', layersBtn);
   }
 
   function renderSide() {
@@ -542,16 +701,13 @@ export async function openLive(root, start = null) {
         el('h4', {}, 'Calibrate the live picture'),
         el('p', { class: 'note' }, 'The picture is frozen. Choose a landmark, click it in the picture (right-click removes). Green lines preview the fit. The camera may pan afterwards: the server follows it.'),
         el('div', { class: names.length >= 4 ? 'ok' : 'warn' }, `${names.length} floor landmarks placed${names.length >= 4 ? '' : ' (need 4+)'}`),
-        el('div', { class: 'lm-list tall' }, landmarks.map((l) => el('button', {
-          class: `lm ${l.name === S.calActive ? 'on' : ''} ${l.name in S.calPoints ? 'placed' : ''} ${l.z ? 'rim' : ''}`,
-          onclick: () => { S.calActive = l.name; renderSide(); },
-        }, l.label)))));
+        landmarkPicker(landmarks, { active: S.calActive, openGroups: S.calOpen, placed: (n) => n in S.calPoints, onPick: (n) => { S.calActive = n; renderSide(); } })));
       return;
     }
     const r = S.result;
     const fps = S.fpsTimes.length > 1 ? (S.fpsTimes.length - 1) / ((S.fpsTimes[S.fpsTimes.length - 1] - S.fpsTimes[0]) / 1000) : 0;
     const body = el('div', { class: 'side-body' });
-    body.append(el('div', { class: 'perf' },
+    body.append(el('h4', {}, 'Performance'), el('div', { class: 'perf' },
       el('div', {}, el('b', {}, fps ? fps.toFixed(1) : '–'), el('small', {}, 'overlay fps')),
       el('div', {}, el('b', {}, r ? `${r.proc_ms}` : '–'), el('small', {}, 'ms / frame on server')),
       el('div', {}, el('b', {}, S.serverStream ? '–' : S.latency ? `${Math.round(S.latency)}` : '–'), el('small', {}, 'ms round trip'))));
@@ -600,7 +756,7 @@ export async function openLive(root, start = null) {
   if (start?.kind === 'video') {
     api(`/api/videos/${encodeURIComponent(start.value)}`).then((v) => playStored(v.id, v.filename || v.id)).catch((err) => toast(err.message, 'error'));
   } else if (start?.kind === 'youtube') youtubeDialog(start.value);
-  return () => { alive = false; stopSource(); if (S.ws) S.ws.close(); };
+  return () => { alive = false; document.removeEventListener('keydown', onKey); stopSource(); if (S.ws) S.ws.close(); };
 }
 
 // "Apple M2 Pro (Metal)", "NVIDIA L4", "CPU": where the detector runs.

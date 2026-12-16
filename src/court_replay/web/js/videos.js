@@ -3,7 +3,7 @@
 // replay. Uploads are listed here too. Deleting a video never touches clips
 // already extracted from it (they keep their own copy).
 
-import { api, el, fmtTime, modal, toast } from './util.js';
+import { api, el, fmtDuration, icon, menu, modal, toast } from './util.js';
 
 export const YT_RE = /^https?:\/\/(?:(?:www|m|music)\.)?(?:youtube\.com\/(?:watch\?|shorts\/|live\/|embed\/)|youtu\.be\/)\S+$/i;
 
@@ -40,15 +40,28 @@ function calibLabel(v) {
   if (v.auto_keyframes && v.auto_keyframes === v.keyframes) return `court found${v.calibration_score != null ? ` (${v.calibration_score.toFixed(2)})` : ''}`;
   return 'calibrated';
 }
+/** "5 of 6 shots wide · 4 calibrated" for a video sorted into camera shots. */
+function shotsBadge(v) {
+  const sh = v.shots;
+  if (!sh || !sh.shots) return null;
+  return el('span', { class: 'badge', title: `${sh.wide_s ?? '?'} s of wide play in ${sh.total_s ?? '?'} s. Overlay and extraction use the wide shots only.` },
+    icon('scan'), `${sh.wide} of ${sh.shots} shot${sh.shots === 1 ? '' : 's'} wide · ${sh.calibrated} calibrated`);
+}
+function calibBadge(v) {
+  const label = calibLabel(v);
+  return el('span', { class: `badge ${v.calibrated ? 'ok' : 'muted'}`, title: v.calibrated ? 'The court is mapped: ready for a full replay' : 'Calibrate to extract a full replay' },
+    icon(v.calibrated ? 'circle-check' : 'crosshair'), label.charAt(0).toUpperCase() + label.slice(1));
+}
 
-const panelJobs = async () => (await api('/api/jobs?active=true')).filter((j) => j.kind === 'youtube' || j.kind === 'autocalibrate');
+const panelJobs = async () => (await api('/api/jobs?active=true')).filter((j) => j.kind === 'youtube' || j.kind === 'autocalibrate' || j.kind === 'wide_cut');
 
 export function videoPanel(caps) {
   const list = el('div', { class: 'vp-list' });
   const jobsBox = el('div', { class: 'vp-jobs' });
-  const input = el('input', { type: 'url', placeholder: 'Paste a YouTube link…', class: 'vp-input', autocomplete: 'off' });
-  const go = el('button', { class: 'btn primary', type: 'submit' }, '⤓ Download');
-  const form = el('form', { class: 'vp-form', onsubmit: (e) => { e.preventDefault(); submit(); } }, input, go);
+  const input = el('input', { type: 'url', placeholder: 'Paste a YouTube link…', class: 'vp-input', autocomplete: 'off', 'aria-label': 'YouTube link' });
+  const go = el('button', { class: 'btn primary', type: 'submit', title: 'Download and keep it on this server' }, icon('download'), 'Download');
+  const form = el('form', { class: 'vp-form', onsubmit: (e) => { e.preventDefault(); submit(); } },
+    el('div', { class: 'input-icon' }, icon('tv-minimal-play'), input), go);
   const node = el('aside', { class: 'video-panel' },
     el('div', { class: 'vp-head' }, el('h2', {}, 'Videos'), el('small', { id: 'vp-total' }, '')),
     caps.youtube === false ? el('div', { class: 'warn' }, caps.youtube_detail || 'YouTube downloads are unavailable.') : form,
@@ -76,9 +89,9 @@ export function videoPanel(caps) {
   function renderJobs(jobs) {
     jobsBox.replaceChildren(...jobs.map((j) => el('div', { class: `vp-job ${j.state}` },
       el('div', { class: 'vp-job-top' },
-        el('b', {}, (j.kind === 'autocalibrate' ? '⌖ ' : '') + (j.title || j.url || 'YouTube video')),
-        j.state === 'error' || j.state === 'cancelled' ? el('button', { class: 'icon-btn', title: 'Dismiss', onclick: () => { seen.add(`x${j.id}`); poll(); } }, '✕') :
-          el('button', { class: 'icon-btn', title: 'Cancel', onclick: () => api(`/api/jobs/${j.id}`, { method: 'DELETE' }).then(poll).catch((err) => toast(err.message, 'error')) }, '✕')),
+        el('b', {}, icon(j.kind === 'autocalibrate' ? 'crosshair' : j.kind === 'wide_cut' ? 'scan' : 'download'), el('span', {}, j.title || j.url || 'YouTube video')),
+        j.state === 'error' || j.state === 'cancelled' ? el('button', { class: 'icon-btn small', title: 'Dismiss', onclick: () => { seen.add(`x${j.id}`); poll(); } }, icon('x')) :
+          el('button', { class: 'icon-btn small', title: 'Cancel', onclick: () => api(`/api/jobs/${j.id}`, { method: 'DELETE' }).then(poll).catch((err) => toast(err.message, 'error')) }, icon('x'))),
       j.state === 'error' || j.state === 'cancelled' ? el('small', { class: 'err' }, j.message) :
         j.state === 'queued' && j.position > 1 ? el('small', {}, `Waiting: #${j.position} in line`) :
         el('div', {}, el('div', { class: 'progress' }, el('div', { class: 'bar', style: { width: `${Math.round((j.progress || 0) * 100)}%` } })), el('small', {}, j.message)))));
@@ -89,24 +102,44 @@ export function videoPanel(caps) {
     const t = node.querySelector('#vp-total');
     if (t) t.textContent = videos.length ? `${videos.length} · ${fmtBytes(total)}` : '';
     if (!videos.length) {
-      list.replaceChildren(el('div', { class: 'vp-empty' }, 'No videos yet. Paste a link above, or use “Broadcast footage” to upload a file.'));
+      list.replaceChildren(el('div', { class: 'vp-empty' }, icon('film'), el('b', {}, 'No videos yet'), el('span', {}, 'Paste a YouTube link above, or use “Add footage” to upload a file.')));
       return;
     }
-    list.replaceChildren(...videos.map((v) => el('div', { class: 'vp-item' },
-      el('a', { class: 'vp-thumb', href: `#/live/video/${encodeURIComponent(v.id)}`, title: 'Open in the live overlay' },
-        el('img', { src: `/api/videos/${encodeURIComponent(v.id)}/frame/0.jpg`, alt: '', loading: 'lazy' }),
-        el('span', { class: 'vp-dur' }, fmtTime(v.duration))),
-      el('div', { class: 'vp-info' },
-        el('div', { class: 'vp-title', title: v.filename || v.id }, v.filename || v.id),
-        el('small', {}, [v.source === 'youtube' ? 'YouTube' : 'Upload', `${v.height}p`, fmtBytes(v.size_bytes), calibLabel(v)].filter(Boolean).join(' · ')),
+    list.replaceChildren(...videos.map((v) => {
+      const dur = fmtDuration(v.duration);
+      const more = el('button', { class: 'icon-btn small', title: 'More actions', 'aria-label': 'More actions', 'aria-haspopup': 'menu',
+        onclick: (e) => menu(more, [
+          { icon: 'radio', label: 'Open in the live overlay', onClick: () => { location.hash = `#/live/video/${encodeURIComponent(v.id)}`; } },
+          { icon: 'crosshair', label: 'Calibrate for a full replay', onClick: () => { location.hash = `#/calibrate/${encodeURIComponent(v.id)}`; } },
+          v.shots && v.shots.wide ? { icon: 'scan', label: 'Save wide shots as new video', hint: `${v.shots.wide} wide shot${v.shots.wide === 1 ? '' : 's'}, ${v.shots.wide_s ?? '?'} s`, onClick: () => wideCut(v) } : null,
+          v.source_url ? { icon: 'external-link', label: 'Open on YouTube', onClick: () => window.open(v.source_url, '_blank', 'noopener') } : null,
+          { sep: true },
+          { icon: 'trash-2', label: 'Delete this video', danger: true, onClick: () => confirmDelete(v) },
+        ], { key: `vp-${v.id}`, align: 'end', focus: e.detail === 0 }) }, icon('ellipsis'));
+      return el('div', { class: 'vp-item' },
+        el('a', { class: 'vp-thumb', href: `#/live/video/${encodeURIComponent(v.id)}`, title: 'Open in the live overlay' },
+          el('img', { src: `/api/videos/${encodeURIComponent(v.id)}/frame/0.jpg`, alt: '', loading: 'lazy', onerror: (e) => e.target.remove() }),
+          icon('film', { class: 'vp-thumb-fallback' }),
+          dur ? el('span', { class: 'vp-dur' }, dur) : null),
+        el('div', { class: 'vp-info' },
+          el('div', { class: 'vp-title', title: v.filename || v.id }, v.filename || v.id),
+          el('small', { class: 'vp-meta' }, [v.source === 'youtube' ? 'YouTube' : 'Upload', v.height ? `${v.height}p` : '', fmtBytes(v.size_bytes)].filter(Boolean).join(' · ')),
+          el('div', { class: 'vp-badges' }, calibBadge(v), shotsBadge(v))),
         el('div', { class: 'vp-actions' },
-          el('a', { class: 'btn small', href: `#/live/video/${encodeURIComponent(v.id)}`, title: 'Play it in real time with the tracking overlay and live stats' }, '● Overlay'),
-          el('a', { class: 'btn small', href: `#/calibrate/${encodeURIComponent(v.id)}`, title: 'Calibrate, then extract a full replay with box score and shot chart' }, '⌖ Full replay'),
-          v.source_url ? el('a', { class: 'icon-btn', href: v.source_url, target: '_blank', rel: 'noopener', title: 'Open on YouTube' }, '↗') : null,
-          el('button', {
-            class: 'icon-btn', title: 'Delete this video',
-            onclick: () => confirmDelete(v),
-          }, '🗑'))))));
+          el('a', { class: 'btn xs', href: `#/live/video/${encodeURIComponent(v.id)}`, title: 'Play it in real time with the tracking overlay and live stats' }, icon('radio'), 'Overlay'),
+          el('a', { class: 'btn xs', href: `#/calibrate/${encodeURIComponent(v.id)}`, title: 'Calibrate, then extract a full replay with box score and shot chart' }, icon('crosshair'), 'Full replay'),
+          v.source_url ? el('a', { class: 'icon-btn small', href: v.source_url, target: '_blank', rel: 'noopener', title: 'Open on YouTube', 'aria-label': 'Open on YouTube' }, icon('external-link')) : null,
+          el('span', { class: 'grow' }),
+          more));
+    }));
+  }
+
+  async function wideCut(v) {
+    try {
+      await api(`/api/videos/${encodeURIComponent(v.id)}/wide_cut`, { method: 'POST' });
+      toast('Cutting the wide shots. The new video appears in Videos when it is ready.', 'info');
+      poll();
+    } catch (err) { toast(err.message, 'error', 7000); }
   }
 
   function confirmDelete(v) {
@@ -123,7 +156,7 @@ export function videoPanel(caps) {
               refresh();
             } catch (err) { toast(err.message, 'error'); }
           },
-        }, 'Delete')]);
+        }, icon('trash-2'), 'Delete')]);
   }
 
   async function refresh() {
@@ -139,7 +172,7 @@ export function videoPanel(caps) {
     for (const j of jobs) {
       if (j.state === 'done' && !seen.has(j.id)) {
         seen.add(j.id); finished = true;
-        toast(j.kind === 'youtube' ? `${j.message}: ${j.title || 'video'}` : `${j.title || 'Video'}: ${j.message}`, 'ok', 6000);
+        toast(j.kind === 'youtube' || j.kind === 'wide_cut' ? `${j.message}: ${j.title || 'video'}` : `${j.title || 'Video'}: ${j.message}`, 'ok', 6000);
       }
     }
     renderJobs(jobs.filter((j) => j.state !== 'done' && !seen.has(`x${j.id}`)));
