@@ -167,15 +167,20 @@ The court lines are found without clicks, and nothing assumes a team's
 colours: every frame learns its own floor.
 
 1. **Floor.** The smooth parts of the picture are grouped by colour, and the
-   biggest group low in the frame is taken as the bare floor. The crowd is
+   biggest group low in the frame is taken as the bare floor (colour groups
+   only a shade apart, which lighting makes of one wooden floor, count as one). The crowd is
    recognised by its texture (strong edges pointing every way), not its colour.
 2. **Paint and lines.** Areas painted a different colour from the floor (lane,
    apron, centre circle) give their borders; light or dark thin lines on the
    floor are found too. Players and referees are masked out.
 3. **Camera.** A painted four-sided area is tried as either lane, which pins
-   the camera down at once. Otherwise a search over broadcast camera poses
-   (pan, tilt, zoom, position: low and close, or high and far as in an NBA
-   arena) is run, and the best poses are refined against the lines.
+   the camera down at once. Otherwise the camera is searched for: on a real
+   floor first from a standard NBA main-camera position (centre line, about
+   110 ft back from the near sideline, 40 ft up), searching only pan, tilt and
+   zoom; then over every pose (position too). Once a video's shots have given
+   a few fits, its own camera position is worked out from them (one position
+   explains them all) and used instead. The best poses are refined against
+   the lines.
 4. **Score.** Each fit is scored by F1 (projected court lines that land on
    lines, and lines the court explains), counting only the visible floor, and
    by how much of the floor falls on the court. A fit is kept at 0.38 or more
@@ -183,12 +188,25 @@ colours: every frame learns its own floor.
    the near sideline. Close-ups, crowd shots and graphics give no fit rather
    than a wrong one.
 
-A frame takes about 0.5 s on CPU when a lane is found and 3–5 s when the
-search has to run. On frames sampled every 3 s from four real broadcast
-clips, the court was found in 17 of 40 frames, and every fit was right. Of the
-other 23, three are close-ups (correctly left out) and the rest are wide shots
-the tuning doesn't yet catch: in some the floor isn't found, in others the
-lane is hidden by players or the lines are too faint to score well. During
+A frame takes about 0.5 s on CPU when a lane is found and 2–3 s when the
+search has to run.
+
+**Benchmark.** `tests/data/calib_gt` holds 12 stills from the four broadcast
+test clips (both baskets, wide and tight zooms) with the court lines labelled
+by hand, snapped to the image edges and intersected. These labels are good to
+about 0.2–1 ft (lens distortion bends the widest views). `court-replay
+bench-calib` scores auto-calibration against them: the share of stills
+found, and the error in feet over the floor the camera sees. With no person
+boxes and no prior (the hardest case):
+
+| | found | median error | worst 90th percentile |
+| --- | --- | --- | --- |
+| before | 4 of 12 | 0.62 ft | 6.0 ft |
+| now | 11 of 12 | 0.49 ft | 4.1 ft |
+
+Most of the gain comes from searching from the main-camera position. That
+position was measured on these same stills, so the next arena's footage may
+do less well; the search allows about 20 ft either way. During
 extraction, camera motion carries a fit along between keyframes, so a clip
 needs only some frames to be found. The tests also run
 real frames with their colours turned (purple paint to green, gold floor to
@@ -206,7 +224,12 @@ upload the video is first split into **camera shots**:
    a wide game shot shows 15–72% floor, while a close-up on the floor fills
    75% or more and a crowd or bench shot has almost none.
 3. **Each wide shot is calibrated** by trying a frame every 0.5 s until the
-   court is found. The camera motion then carries the fit back to the shot's
+   court is found. Once three shots are calibrated, the main camera's position
+   is worked out from them (`camera` in `shots.json`), and every other shot
+   searches only where that camera points and its zoom; shots tried before it
+   was known get a second look at the end. When a detector service is running
+   (`COURT_REPLAY_INFERENCE`, or `COURT_REPLAY_SHOT_BOXES=1`), players are
+   masked out of each try too. The camera motion then carries the fit back to the shot's
    first frame, so the shot is covered from start to end.
 4. The result is saved as `shots.json`, and one or two keyframes per wide shot
    go into `calibration.json`.
@@ -221,8 +244,8 @@ Then everything uses it:
 - **Save wide shots as a new video** (`POST /api/videos/{id}/wide_cut`) writes a
   video with only the wide shots, back to back, already calibrated.
 
-On the four real highlight clips, 20 of 23 wide shots were calibrated and
-every close-up was spotted. That covers about 85% of the wide-shot time.
+On the four real highlight clips, 22 of 23 wide shots were calibrated (20
+before the camera position was used) and every close-up was spotted.
 
 Sorting runs in the background and in parallel: the video is read once for
 its cuts, and each shot is sorted as soon as it ends, by worker processes
@@ -277,7 +300,14 @@ Then the overlay follows the camera as it pans and draws on the video:
 - a radar minimap.
 
 The side panel shows possession, passes, turnovers, spacing, the players in
-view and timings (overlay fps, server ms/frame, round trip). **Record** keeps
+view and timings (overlay fps, server ms/frame, round trip).
+
+**Slower playback** (the **1×** button on the playback bar, or **S**: 1×, ½×,
+¼×) gives the analysis more time per frame on stored videos, files and
+YouTube videos: at ½× a CPU detector gets through about twice as many of the
+video's frames, so tracking is denser and fast pans lose the court less often.
+The stats stay in video time. It doesn't make the court search itself more
+accurate (the frames are the same ones), and live broadcasts can't be slowed. **Record** keeps
 the tracking (10 Hz), and **Save clip** opens it in the full replay viewer.
 
 How it works: the browser sends JPEG frames over a WebSocket, scaled down to
@@ -296,6 +326,7 @@ court-replay import csv tracks.csv --fps 25 --units m --origin corner -o data/cl
 court-replay extract game.mp4 --calibration cal.json -o data/clips/game --start 60 --end 90 --detector small
 court-replay extract game.mp4 --auto-calibrate -o data/clips/game   # no clicks
 court-replay stats data/clips/q2
+court-replay bench-calib                                       # auto-calibration vs hand-labelled stills
 court-replay serve --host 0.0.0.0 --port 8000
 court-replay worker --redis redis://localhost:6379/0           # run queued jobs
 court-replay inference --device cuda --batch 16 --port 7000   # shared GPU detector

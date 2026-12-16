@@ -20,6 +20,7 @@ while the server is reading a stream itself.
 | `save` | `title` | write the recording as a clip; replies `{"type": "saved", "id"}` |
 | `stream` | `url` or `video_id`, `every`, `wide_only` | the server reads the source itself, in real time (it drops frames when it falls behind), processing every `every`-th frame. `url` is a YouTube link or an `rtsp`/`rtmp`/`http(s)`/`udp`/`srt` URL; `video_id` is a stored video. With `wide_only` (default true) and a stored video whose shots were analysed, only wide shots are played |
 | `seek` | `t` (seconds) | jump to a time in a stored video or a downloaded/finite stream. Paused, the frame there is sent and analysed and the stream stays paused. A time inside a skipped shot lands on the next wide shot |
+| `speed` | `speed` (0.1–1) | play a server-read stored video or finite stream slower, giving the detector more time per frame; replies `{"type": "speed", "speed"}`. Kept for the next `stream` on this connection; live sources always play at 1 |
 | `seek_hint` | `t` | sent while a seek slider is dragged; the server ignores it |
 | `pause` | | pause a server-read stream; the server re-sends the frame it stopped on, then `paused` |
 | `resume` | | resume; after a `calibrate`, the frame it paused on is processed again first, as the anchor for camera tracking |

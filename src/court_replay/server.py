@@ -621,7 +621,7 @@ def create_app() -> FastAPI:
         running = asyncio.Event()
         running.set()
         poke = asyncio.Event()  # wakes a stream for a pause, resume or seek
-        ctl: dict = {"seek": None}
+        ctl: dict = {"seek": None, "speed": 1.0, "rebase": False}
         anchor = {"pending": False}
 
         async def send_json(data):
@@ -666,6 +666,11 @@ def create_app() -> FastAPI:
             fps = fps if 1 <= fps <= 120 else 30.0
             n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             seekable = n_total > 0 and not is_live
+
+            def rate() -> float:
+                """Frames a second of wall time: slowed playback gives the detector
+                more time per frame (a live broadcast can't be slowed)."""
+                return fps * (1.0 if is_live else ctl["speed"])
             duration = n_total / fps if seekable else None
             # A stored video sorted into camera shots plays only its wide shots, each
             # starting with its own calibration. The shot list may still be growing
@@ -799,7 +804,7 @@ def create_app() -> FastAPI:
                         await send_json({"type": "ended"})
                         return
                 follow_every = max(1, round(fps / 30))
-                clock = time.monotonic() - pos["n"] / fps
+                clock = time.monotonic() - pos["n"] / rate()
                 while True:
                     if not running.is_set() or ctl["seek"] is not None:
                         # Paused (or a seek asked for): show where we are, wait for
@@ -830,15 +835,18 @@ def create_app() -> FastAPI:
                             anchor["pending"] = False
                             session.take_motion()  # calibrated on this very frame
                             await analyse(last_image, pos["n"] / fps, (np.eye(3), False))
-                        clock = time.monotonic() - pos["n"] / fps
+                        clock = time.monotonic() - pos["n"] / rate()
                         await position(force=True)
                     n = pos["n"]
                     # Keep to real time: drop frames we are behind on (grab skips
                     # decoding), and wait when a file or VOD runs ahead of the clock.
-                    behind = (time.monotonic() - clock) - n / fps
+                    if ctl["rebase"]:  # the speed changed: carry on from here at the new rate
+                        ctl["rebase"] = False
+                        clock = time.monotonic() - n / rate()
+                    behind = (time.monotonic() - clock) - n / rate()
                     await refresh_shots()
                     here = shots.at(n) if shots is not None else None
-                    if behind > 2 / fps and not (here is not None and here.start == n):  # never drop a shot's first frame
+                    if behind > 2 / rate() and not (here is not None and here.start == n):  # never drop a shot's first frame
                         ok = await io(cap.grab)
                         if not ok:
                             await send_json({"type": "ended"})
@@ -858,7 +866,7 @@ def create_app() -> FastAPI:
                         if not await jump_to(n):
                             await send_json({"type": "ended"})
                             return
-                        clock = time.monotonic() - pos["n"] / fps
+                        clock = time.monotonic() - pos["n"] / rate()
                         await position(force=True)
                         continue
                     ok, image = await io(cap.read)
@@ -947,6 +955,11 @@ def create_app() -> FastAPI:
                     elif kind == "seek":
                         ctl["seek"] = max(0.0, float(data["t"]))
                         poke.set()
+                    elif kind == "speed":
+                        ctl["speed"] = min(1.0, max(0.1, float(data.get("speed", 1.0))))
+                        ctl["rebase"] = True
+                        poke.set()
+                        await send_json({"type": "speed", "speed": ctl["speed"]})
                     elif kind == "seek_hint":
                         pass  # the browser seeked its own video: the motion tracker sees a cut
                     elif kind == "record":

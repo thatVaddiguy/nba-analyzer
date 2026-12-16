@@ -145,3 +145,47 @@ def test_followed_motion_matches_stepping_and_flags_cuts(tmp_path):
     assert s.take_motion()[1]
     s.jump()
     assert not s.take_motion()[1]
+
+
+def test_slowed_playback_gives_the_detector_more_frames(tmp_path, monkeypatch):
+    """At half speed a stored video takes twice as long and the detector, which
+    takes what it can, gets through more of its frames."""
+    import json
+    import time
+
+    folder = server.videos_root() / "slow"
+    folder.mkdir(parents=True)
+    _, dets, _ = render(folder / "v.mp4", seconds=1.6)  # 25 fps
+    (folder / "info.json").write_text(json.dumps({"id": "slow", "file": "v.mp4"}))
+
+    class Slow(SequenceDetector):
+        def detect(self, frames):
+            time.sleep(0.1)
+            return super().detect(frames)
+
+    monkeypatch.setattr(server, "LIVE_DETECTOR_FACTORY", lambda: Slow(dets))
+    client = TestClient(server.create_app())
+
+    def play(speed):
+        results = 0
+        t0 = time.monotonic()
+        with client.websocket_connect("/ws/live") as ws:
+            ws.send_json({"type": "speed", "speed": speed})
+            ws.send_json({"type": "stream", "video_id": "slow"})
+            while True:
+                m = ws.receive()
+                if m.get("bytes"):
+                    continue
+                msg = json.loads(m["text"])
+                if msg["type"] == "speed":
+                    assert msg["speed"] == speed
+                elif msg["type"] == "result":
+                    results += 1
+                elif msg["type"] == "ended":
+                    break
+        return time.monotonic() - t0, results
+
+    t1, r1 = play(1.0)
+    t2, r2 = play(0.5)
+    assert t2 > 1.6 * t1 - 0.5 and t2 > 2.6  # 1.6 s of video at half speed
+    assert r2 > r1
