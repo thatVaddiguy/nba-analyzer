@@ -206,8 +206,9 @@ Where it runs:
   default): the court is re-found at the start, after every camera cut, and
   every 8 seconds, so cuts to another angle no longer break tracking.
 - **In the live overlay** (**✨ Auto court**, on by default): the same happens
-  at the start and after cuts, with a re-check every 5 s. A hand calibration
-  wins until the camera cuts away.
+  at the start and after cuts, with a re-check every 5 s. The search runs in
+  the background, so the picture never waits for it. A hand calibration wins
+  until the camera cuts away.
 
 Frames with no lane in view and few clean lines are often left without a
 fit; a manual keyframe fills the gap, which is what the Calibrate tools are

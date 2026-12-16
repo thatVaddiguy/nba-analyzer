@@ -162,12 +162,17 @@ def test_download_error_cleans_up(monkeypatch):
 
 
 def _next_result(ws):
-    """Stream mode: a JPEG frame, then its result."""
-    frame = ws.receive()
-    assert frame.get("bytes"), frame
-    msg = json.loads(ws.receive()["text"])
-    assert msg["type"] == "result"
-    return frame["bytes"], msg
+    """Stream mode: frames come at the video's rate and results as they are ready.
+    Returns the latest frame seen (or None) and the next result."""
+    frame = None
+    while True:
+        m = ws.receive()
+        if m.get("bytes"):
+            frame = m["bytes"]
+            continue
+        msg = json.loads(m["text"])
+        assert msg["type"] == "result", msg
+        return frame, msg
 
 
 def test_live_plays_a_stored_video_with_pause_and_calibrate(stored_video, monkeypatch):
@@ -183,8 +188,8 @@ def test_live_plays_a_stored_video_with_pause_and_calibrate(stored_video, monkey
         info = ws.receive_json()
         assert info["type"] == "stream_info" and info["title"] == "Hawks vs Comets"
         t0 = time.monotonic()
-        _, first = _next_result(ws)
-        assert not first["calibrated"]
+        frame, first = _next_result(ws)
+        assert frame and not first["calibrated"]
         _next_result(ws)
 
         ws.send_json({"type": "pause"})

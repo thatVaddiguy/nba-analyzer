@@ -543,6 +543,8 @@ def create_app() -> FastAPI:
         return Response("".join(lines), media_type="text/plain; version=0.0.4")
 
     # ----------------------------------------------------------------- live
+    DISPLAY_FPS = float(os.environ.get("COURT_REPLAY_DISPLAY_FPS") or 30)
+
     @app.websocket("/ws/live")
     async def live_socket(ws: WebSocket):
         """Binary JPEG frames in, JSON overlay results out (see docs/live.md)."""
@@ -608,17 +610,24 @@ def create_app() -> FastAPI:
                 return
             fps = cap.get(cv2.CAP_PROP_FPS)
             fps = fps if 1 <= fps <= 120 else 30.0
+            # The picture goes out at the source's rate (at most DISPLAY_FPS) whatever
+            # the detector manages; the detector always takes the newest frame, and
+            # its results follow as they are ready.
+            show_every = max(1, round(fps / DISPLAY_FPS))
             last_jpg: bytes | None = None
             last_image = None
+            busy: asyncio.Task | None = None
 
-            async def process_and_send(image):
+            async def show(image):
                 nonlocal last_jpg, last_image
-                result = await asyncio.to_thread(process, image, n / fps)
-                ok, jpg = cv2.imencode(".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 80])
+                ok, jpg = await asyncio.to_thread(cv2.imencode, ".jpg", image, [cv2.IMWRITE_JPEG_QUALITY, 80])
                 last_jpg, last_image = jpg.tobytes(), image
                 async with send_lock:
                     await ws.send_bytes(last_jpg)
-                    await ws.send_json({"type": "result", **result})
+
+            async def analyse(image, t):
+                result = await asyncio.to_thread(process, image, t)
+                await send_json({"type": "result", **result})
 
             try:
                 n = 0
@@ -626,6 +635,8 @@ def create_app() -> FastAPI:
                 while True:
                     if not running.is_set():
                         # Show the frame we stopped on, then wait for the calibration.
+                        if busy:
+                            await busy
                         async with send_lock:
                             if last_jpg is not None:
                                 await ws.send_bytes(last_jpg)
@@ -633,7 +644,7 @@ def create_app() -> FastAPI:
                         await running.wait()
                         if anchor["pending"] and last_image is not None:
                             anchor["pending"] = False
-                            await process_and_send(last_image)
+                            await analyse(last_image, n / fps)
                         clock = time.monotonic() - n / fps
                     # Keep to real time: drop frames we are behind on (grab skips
                     # decoding), and wait when a file or VOD runs ahead of the clock.
@@ -649,16 +660,23 @@ def create_app() -> FastAPI:
                         await asyncio.sleep(-behind)
                     ok, image = await asyncio.to_thread(cap.read)
                     if not ok:
+                        if busy:
+                            await busy
                         await send_json({"type": "ended"})
                         return
                     n += 1
-                    if n % every:
-                        continue
                     h, w = image.shape[:2]
                     if w > 1280:
                         image = cv2.resize(image, (1280, int(h * 1280 / w)))
-                    await process_and_send(image)
+                    if n % show_every == 0:
+                        await show(image)
+                    if n % every == 0 and (busy is None or busy.done()):
+                        if busy is not None:
+                            busy.result()  # surface an error from the last frame
+                        busy = asyncio.create_task(analyse(image, n / fps))
             finally:
+                if busy and not busy.done():
+                    busy.cancel()
                 cap.release()
 
         try:

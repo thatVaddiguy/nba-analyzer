@@ -9,9 +9,12 @@ an ordinary clip for the replay viewer.
 
 from __future__ import annotations
 
+import os
 import threading
 import time
 from collections import defaultdict, deque
+from concurrent.futures import Future, ThreadPoolExecutor
+from dataclasses import dataclass
 
 import numpy as np
 import pandas as pd
@@ -31,10 +34,41 @@ from .tracking import (
 RECORD_FPS = 10.0
 COURT_MARGIN_FT = 3.0
 
+# Court searches take 0.5-5 s of CPU: they run here, beside the frame loop,
+# so a live picture never waits for one. Shared by every live session.
+_calibrators: ThreadPoolExecutor | None = None
+_calibrators_lock = threading.Lock()
+
+
+def _calibrator_pool() -> ThreadPoolExecutor:
+    global _calibrators
+    with _calibrators_lock:
+        if _calibrators is None:
+            n = int(os.environ.get("COURT_REPLAY_LIVE_CALIBRATORS") or 2)
+            _calibrators = ThreadPoolExecutor(max_workers=max(1, n), thread_name_prefix="live-autocal")
+        return _calibrators
+
+
+@dataclass
+class _CalJob:
+    """A court search running in the background on a snapshot of one frame."""
+
+    future: Future
+    since: np.ndarray  # camera motion from the snapshot to the latest frame
+    size: tuple[int, int]
+    cuts: int  # the session's cut count when it started: a cut since voids it
+    uncalibrated: bool
+    lost: bool
+
 
 class LiveSession:
-    def __init__(self, detector=None, detector_size: str = "nano"):
+    def __init__(self, detector=None, detector_size: str = "nano", background: bool = True):
         self._detector = detector
+        # Court searches run beside the frame loop (False: inline, for tests
+        # and offline use where every frame may wait).
+        self.background = background
+        self._job: _CalJob | None = None
+        self._cuts = 0
         self.detector_size = detector_size
         self.H: np.ndarray | None = None  # image -> court
         self.rims: dict[str, tuple[float, float]] = {}
@@ -99,7 +133,25 @@ class LiveSession:
     RECHECK_S = 5.0  # automatic calibrations are re-fitted this often (drift)
 
     def _auto_step(self, image, boxes, t: float, lost: bool) -> dict | None:
-        from .extract.autocal import auto_calibrate, rim_pixels
+        from .extract.autocal import auto_calibrate
+
+        if self._job is not None:
+            if not self._job.future.done():
+                return None  # still searching; frames carry on with the camera-tracked fit
+            job, self._job = self._job, None
+            try:
+                fit = job.future.result()
+            except Exception:  # noqa: BLE001 - a failed search is just no fit
+                fit = None
+            if job.cuts != self._cuts or job.size != (image.shape[1], image.shape[0]):
+                self._auto_tried = -1e9  # the picture changed under it: look again now
+                return None
+            self._auto_tried = t  # the retry wait starts when a search ends, not when it starts
+            if fit is None:
+                return None
+            if self.calib_source == "manual" and not (lost or job.lost):
+                return None  # the user calibrated by hand meanwhile
+            return self._apply_fit(fit, job.since, image, boxes, job.uncalibrated, job.lost)
 
         uncalibrated = self.H is None
         if self.calib_source == "manual" and not lost:
@@ -115,20 +167,37 @@ class LiveSession:
                 prior = np.linalg.inv(self.H)
             except np.linalg.LinAlgError:
                 prior = None
-        fit = auto_calibrate(image, boxes, prior=prior)
-        if fit is None:
-            return None
+        if not self.background:
+            fit = auto_calibrate(image, boxes, prior=prior)
+            return None if fit is None else self._apply_fit(fit, None, image, boxes, uncalibrated, lost)
+        self._auto_checked = t  # don't queue another check while this one runs
+        if self.H is None:
+            # Motion isn't followed while uncalibrated: start from this frame.
+            self.motion = MotionEstimator()
+            self.motion.step(image, boxes)
+        future = _calibrator_pool().submit(auto_calibrate, image.copy(), np.array(boxes, float), prior)
+        self._job = _CalJob(future, np.eye(3), (image.shape[1], image.shape[0]), self._cuts, uncalibrated, lost)
+        return None
+
+    def _apply_fit(self, fit, since, image, boxes, uncalibrated: bool, lost: bool) -> dict:
+        """Use a court fit. `since` is the camera motion from the frame it was found
+        on to this one (None: found on this very frame)."""
+        from .extract.autocal import rim_pixels
+
         h, w = image.shape[:2]
-        H = np.linalg.inv(fit.H)
+        G = fit.H if since is None else since @ fit.H  # court -> this frame
+        G = G / G[2, 2]
+        H = np.linalg.inv(G)
         self.H = H / H[2, 2]
-        self.rims = rim_pixels(fit.H, (w, h))
+        self.rims = rim_pixels(G, (w, h))
         self.size = (w, h)
-        self.motion = MotionEstimator()
-        self.motion.step(image, boxes)
+        if since is None:
+            self.motion = MotionEstimator()
+            self.motion.step(image, boxes)
         if uncalibrated or lost:
             self.tracker.reset()
         self.calib_source, self.calib_score = "auto", round(fit.score, 3)
-        self._auto_checked = t
+        self._auto_checked = self.last_t if self.last_t is not None else 0.0
         self._auto_tried = -1e9  # the retry throttle is for failures only
         return {"source": "auto", "score": self.calib_score, "error_px": round(fit.error_px, 2),
                 "after": "start" if uncalibrated else "cut" if lost else "check"}
@@ -166,16 +235,22 @@ class LiveSession:
         people = dets.loc[dets.cls == "person"]
         boxes = people[["x1", "y1", "x2", "y2"]].to_numpy(float)
         out = {"t": round(t, 3), "frame": self.frames, "calibrated": self.H is not None, "players": [], "ball": None}
-        if self.H is not None:
+        if self.H is not None or self._job is not None:
             M = self.motion.step(image, boxes)
             if M is None:
-                out["lost"] = True
+                self._cuts += 1  # voids a court search started before the cut
+                self._auto_tried = -1e9  # look for the court again straight away
+                if self.H is not None:
+                    out["lost"] = True
                 self.motion = MotionEstimator()
                 self.motion.step(image, boxes)
             else:
-                self.H = self.H @ np.linalg.inv(M)
-                self.H /= self.H[2, 2]
-                self.rims = {k: tuple(homography.apply(M, [v])[0]) for k, v in self.rims.items()}
+                if self._job is not None:
+                    self._job.since = M @ self._job.since
+                if self.H is not None:
+                    self.H = self.H @ np.linalg.inv(M)
+                    self.H /= self.H[2, 2]
+                    self.rims = {k: tuple(homography.apply(M, [v])[0]) for k, v in self.rims.items()}
         if self.auto:
             if out.get("lost"):
                 self.stale = True

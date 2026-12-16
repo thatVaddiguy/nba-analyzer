@@ -147,7 +147,7 @@ def test_live_session_calibrates_itself_and_recovers_after_a_cut(tmp_path):
     shots = [(0, camera_homography(0, 22, 760)), (20, camera_homography(-24, 23, 1200))]
     _, dets, truth = render(tmp_path / "v.mp4", seconds=2.0, shots=shots, pan_speed=1.0)
     cap = cv2.VideoCapture(str(tmp_path / "v.mp4"))
-    s = LiveSession(detector=SequenceDetector(dets))
+    s = LiveSession(detector=SequenceDetector(dets), background=False)
     s.auto = True
     events, errs = [], {"before": [], "after": []}
     for f in range(50):
@@ -214,3 +214,34 @@ def test_upload_and_download_are_calibrated_automatically(tmp_path, monkeypatch)
     assert done["state"] == "done" and done["calibration"]["found"] >= 1
     assert "calibrated" in done["message"]
     assert client.post(f"/api/videos/{done['video_id']}/autocalibrate/999").status_code == 404
+
+
+def test_live_court_search_never_holds_up_frames(tmp_path):
+    """In the background the search runs beside the frames; its fit is moved
+    along by the camera motion since the frame it was found on."""
+    import time
+
+    from sequence_detector import SequenceDetector
+    from court_replay.live import LiveSession
+
+    _, dets, truth = render(tmp_path / "v.mp4", seconds=3.0, shots=[(0, camera_homography(-10, 22, 900))],
+                            pan_speed=4.0)
+    cap = cv2.VideoCapture(str(tmp_path / "v.mp4"))
+    s = LiveSession(detector=SequenceDetector(dets))
+    s.auto = True
+    slowest, found_at, errs = 0.0, None, []
+    for f in range(75):
+        ok, img = cap.read()
+        assert ok
+        t0 = time.perf_counter()
+        out = s.process(img, t=f / 25)
+        slowest = max(slowest, time.perf_counter() - t0)
+        if "recalibrated" in out and found_at is None:
+            found_at = f
+        if out["calibrated"] and out["players"]:
+            tr = truth.loc[truth.frame == f]
+            errs.append(np.median([np.min(np.hypot(tr.x - p["x"], tr.y - p["y"])) for p in out["players"]]))
+        time.sleep(0.04)  # a live source: frames arrive over time
+    assert slowest < 0.3, slowest  # a search takes seconds; no frame waited for one
+    assert found_at is not None and found_at > 0  # the fit arrived later, from the background
+    assert len(errs) > 20 and np.median(errs) < 0.6  # and was carried to the frame it arrived on

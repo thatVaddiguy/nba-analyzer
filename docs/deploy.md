@@ -79,6 +79,8 @@ throughput figures are published.
 | `COURT_REPLAY_DEVICE` | `auto` | `cuda`, `cuda:1`, `mps` or `cpu` for a local detector |
 | `COURT_REPLAY_FP16` | `auto` | half precision on CUDA; `1` also tries it on Apple GPUs (`mps`); `0` turns it off |
 | `COURT_REPLAY_BATCH` | 8 | largest detector batch |
+| `COURT_REPLAY_DISPLAY_FPS` | 30 | most frames per second a server-read live stream sends to the browser |
+| `COURT_REPLAY_LIVE_CALIBRATORS` | 2 | background threads for live court searches (shared by all sessions) |
 | `COURT_REPLAY_BATCH_WAIT_MS` | 8 | how long to wait to fill a batch |
 | `COURT_REPLAY_GPU_WORKERS` | 1 | extraction jobs at once (in-process queue) |
 | `COURT_REPLAY_WORKERS` | 2 | downloads and calibrations at once (in-process queue) |
