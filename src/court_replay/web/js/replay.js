@@ -3,7 +3,7 @@
 import { View, COURT, isThree } from './court.js';
 import { ClipModel, mph } from './model.js';
 import { liveStats, render, snapshot, teamColour } from './render.js';
-import { api, el, fmtClock, fmtTime, modal, rgba, toast } from './util.js';
+import { api, brand, el, fmtClock, fmtTime, icon, menu, menuButton, modal, reanchorMenu, rgba, tip, toast } from './util.js';
 
 const SPEEDS = [0.1, 0.25, 0.5, 1, 1.5, 2, 4, 8];
 const LAYER_DEFAULTS = {
@@ -51,18 +51,21 @@ export async function openReplay(root, clipId) {
   const controls = el('div', { class: 'controls' });
   const side = el('aside', { class: 'side' });
   const header = el('header', { class: 'topbar' },
-    el('a', { class: 'brand', href: '#/' }, el('span', { class: 'logo' }, '◉'), 'court-replay'),
-    el('div', { class: 'clip-title', title: info.source }, info.title),
+    brand(),
+    el('nav', { class: 'crumbs', 'aria-label': 'Breadcrumb' }, el('a', { href: '#/' }, 'Library'), icon('chevron-right'),
+      el('span', { class: 'clip-title', title: info.source }, info.title)),
     el('div', { class: 'top-actions' },
-      el('button', { class: 'btn ghost', onclick: () => snapshotPng(), title: 'Save the court as PNG' }, '⤓ PNG'),
       recordButton(),
-      el('a', { class: 'btn ghost', href: `/api/clips/${clipId}/export.csv`, title: 'Download tracking CSV' }, '⤓ CSV'),
-      el('button', { class: 'btn ghost', onclick: showHelp, title: 'Keyboard shortcuts (?)' }, '?')));
+      menuButton({ label: 'Export', iconName: 'download', cls: 'btn ghost sm', key: 'export', align: 'end', items: [
+        { icon: 'image-down', label: 'Court as PNG', hint: 'The current frame, as drawn', onClick: () => snapshotPng() },
+        { icon: 'file-spreadsheet', label: 'Tracking CSV', hint: 'Positions for every frame', onClick: () => { el('a', { href: `/api/clips/${clipId}/export.csv`, download: '' }).click(); } },
+      ] }),
+      el('button', { class: 'icon-btn', onclick: showHelp, title: 'Keyboard shortcuts (?)', 'aria-label': 'Keyboard shortcuts' }, icon('keyboard'))));
   const main = el('div', { class: 'replay' },
     header,
     el('div', { class: 'replay-body' },
       el('div', { class: 'replay-main' }, scorebug, stageWrap,
-        el('div', { class: 'timeline-wrap' }, timeline, timeTip), controls),
+        el('div', { class: 'deck' }, el('div', { class: 'timeline-wrap' }, timeline, timeTip), controls)),
       side));
   root.replaceChildren(main);
 
@@ -121,6 +124,7 @@ export async function openReplay(root, clipId) {
     if (S.layers.hud) drawHud(); else hud.classList.add('hidden');
     if (snap.f !== lastFrame) {
       lastFrame = snap.f;
+      if (timeEl) timeEl.textContent = `${fmtTime(S.t)} / ${fmtTime(model.duration)}`;
       updateScorebug();
       updateLivePanel();
       highlightEvent();
@@ -184,53 +188,56 @@ export async function openReplay(root, clipId) {
   }
 
   // -------------------------------------------------------------- controls
-  function chip(label, key, title, cycle) {
-    const v = S.layers[key];
-    const on = cycle ? v !== cycle[cycle.length - 1] && v !== 'off' : !!v;
-    return el('button', {
-      class: `chip ${on ? 'on' : ''}`, title,
-      onclick: () => {
-        if (cycle) S.layers[key] = cycle[(cycle.indexOf(S.layers[key]) + 1) % cycle.length];
-        else S.layers[key] = !S.layers[key];
-        persist();
-        renderControls();
-      },
-    }, cycle ? `${label}: ${S.layers[key]}` : label);
-  }
   function persist() { localStorage.setItem('cr.layers', JSON.stringify(S.layers)); }
-
+  const TOGGLES = [
+    ['trails', 'Trails', 'T', 'Movement trails'], ['control', 'Space control', 'C', 'Nearest-player space control'],
+    ['hull', 'Spacing', 'S', 'Offense convex hull and area'], ['lanes', 'Pass lanes', 'P', 'Passing lanes from the ball handler'],
+    ['guards', 'Matchups', 'G', 'Nearest defender to each attacker'], ['shots', 'Shots', null, 'Shot overlays'],
+    ['hud', 'HUD', 'I', 'Live numbers'], ['follow', 'Follow ball', 'F', 'Camera follows the ball'],
+  ];
+  function layerItems() {
+    const toggle = (key) => () => { S.layers[key] = !S.layers[key]; persist(); renderControls(); };
+    return [
+      { heading: 'Overlays' },
+      ...TOGGLES.map(([key, label, kbd, hint]) => ({ label, title: hint, kbd, checked: !!S.layers[key], onClick: toggle(key) })),
+      { sep: true },
+      { label: 'Labels', kbd: 'L', value: S.layers.labels, options: LABEL_MODES.map((m) => [m, m]), onPick: (v) => { S.layers.labels = v; persist(); renderControls(); } },
+      { label: 'Heatmap', kbd: 'H', value: S.layers.heat, options: HEAT_MODES.map((m) => [m, m]), onPick: (v) => { S.layers.heat = v; S._heatKey = null; persist(); renderControls(); } },
+      { label: 'Court theme', value: S.theme, options: ['hardwood', 'night', 'chalk'].map((t) => [t, t]), onPick: (v) => { S.theme = v; localStorage.setItem('cr.theme', S.theme); } },
+    ];
+  }
+  let timeEl = null;
   function renderControls() {
-    const sp = el('select', { class: 'speed', title: 'Playback speed (↑/↓)', onchange: (e) => { S.speed = +e.target.value; } },
+    const sp = el('select', { class: 'speed', title: 'Playback speed (↑/↓)', 'aria-label': 'Playback speed', onchange: (e) => { S.speed = +e.target.value; } },
       SPEEDS.map((v) => el('option', { value: v, selected: v === S.speed }, `${v}×`)));
+    const ib = (ic, title, onclick, extra) => el('button', { class: 'icon-btn', title, 'aria-label': title, onclick }, icon(ic), extra || null);
+    const nOn = TOGGLES.filter(([k]) => S.layers[k]).length + (S.layers.heat !== 'off' ? 1 : 0) + (S.layers.labels !== 'off' ? 1 : 0);
+    const layersBtn = el('button', { class: 'btn sm has-menu', title: 'Layers: trails, labels, spacing, heatmap…', 'aria-haspopup': 'menu',
+      onclick: (e) => menu(layersBtn, layerItems, { key: 'layers', align: 'end', focus: e.detail === 0 }) },
+    icon('layers'), el('span', {}, 'Layers'), el('span', { class: 'count' }, nOn), icon('chevron-down', { class: 'caret' }));
+    timeEl = el('span', { class: 'time' }, `${fmtTime(S.t)} / ${fmtTime(model.duration)}`);
     controls.replaceChildren(
       el('div', { class: 'transport' },
-        el('button', { class: 'icon-btn', title: 'Previous event ([)', onclick: () => jumpEvent(-1) }, '⏮'),
-        el('button', { class: 'icon-btn', title: 'Back 5 s (←)', onclick: () => seek(S.t - 5) }, '↺5'),
-        el('button', { class: 'icon-btn', title: 'Previous frame (,)', onclick: () => seek(S.t - 1 / model.fps) }, '‹'),
-        el('button', { class: 'play', title: 'Play / pause (Space)', onclick: () => setPlaying(!S.playing) }, S.playing ? '❚❚' : '▶'),
-        el('button', { class: 'icon-btn', title: 'Next frame (.)', onclick: () => seek(S.t + 1 / model.fps) }, '›'),
-        el('button', { class: 'icon-btn', title: 'Forward 5 s (→)', onclick: () => seek(S.t + 5) }, '5↻'),
-        el('button', { class: 'icon-btn', title: 'Next event (])', onclick: () => jumpEvent(1) }, '⏭'),
+        el('div', { class: 'tgroup' },
+          ib('skip-back', 'Previous event ([)', () => jumpEvent(-1)),
+          ib('rotate-ccw', 'Back 5 s (←)', () => seek(S.t - 5), el('span', { class: 'ib-num' }, '5')),
+          ib('chevron-left', 'Previous frame (,)', () => seek(S.t - 1 / model.fps)),
+          el('button', { class: `play ${S.playing ? 'playing' : ''}`, title: 'Play / pause (Space)', 'aria-label': S.playing ? 'Pause' : 'Play', onclick: () => setPlaying(!S.playing) }, icon(S.playing ? 'pause' : 'play')),
+          ib('chevron-right', 'Next frame (.)', () => seek(S.t + 1 / model.fps)),
+          ib('rotate-cw', 'Forward 5 s (→)', () => seek(S.t + 5), el('span', { class: 'ib-num' }, '5')),
+          ib('skip-forward', 'Next event (])', () => jumpEvent(1))),
+        timeEl,
         sp,
-        el('span', { class: 'time' }, `${fmtTime(S.t)} / ${fmtTime(model.duration)}`),
-        S.loop ? el('button', { class: 'chip on', title: 'Clear loop (double-click the timeline)', onclick: () => { S.loop = null; S._heatKey = null; renderControls(); dirtyTimeline = true; } }, `⟲ loop ${fmtTime(S.loop[0] / model.fps)}–${fmtTime(S.loop[1] / model.fps)} ✕`) : null),
-      el('div', { class: 'layers' },
-        chip('Trails', 'trails', 'Movement trails (T)'),
-        chip('Labels', 'labels', 'Cycle labels (L)', LABEL_MODES),
-        chip('Space', 'control', 'Nearest-player space control (C)'),
-        chip('Spacing', 'hull', 'Offense convex hull and area (S)'),
-        chip('Pass lanes', 'lanes', 'Passing lanes from the ball handler (P)'),
-        chip('Matchups', 'guards', 'Nearest defender to each attacker (G)'),
-        chip('Heat', 'heat', 'Cycle heatmap (H)', HEAT_MODES),
-        chip('Shots', 'shots', 'Shot overlays'),
-        chip('Follow ball', 'follow', 'Camera follows the ball (F)'),
-        chip('HUD', 'hud', 'Live numbers (I)'),
-        el('span', { class: 'sep' }),
-        el('button', { class: `chip ${S.tool === 'draw' ? 'on tool' : ''}`, title: 'Draw on the court (D). X clears.', onclick: () => setTool('draw') }, '✎ Draw'),
-        el('button', { class: `chip ${S.tool === 'measure' ? 'on tool' : ''}`, title: 'Measure a distance (M)', onclick: () => setTool('measure') }, '📏 Measure'),
-        S.drawings.length ? el('button', { class: 'chip', onclick: () => { S.drawings = []; renderControls(); } }, '✕ Clear ink') : null,
-        el('select', { class: 'theme', title: 'Court theme', onchange: (e) => { S.theme = e.target.value; localStorage.setItem('cr.theme', S.theme); } },
-          ['hardwood', 'night', 'chalk'].map((t) => el('option', { value: t, selected: S.theme === t }, t)))));
+        S.loop ? el('button', { class: 'pill on', title: 'Clear loop (double-click the timeline)', onclick: () => { S.loop = null; S._heatKey = null; renderControls(); dirtyTimeline = true; } },
+          icon('repeat'), `${fmtTime(S.loop[0] / model.fps)}–${fmtTime(S.loop[1] / model.fps)}`, icon('x')) : null,
+        el('span', { class: 'grow' }),
+        el('div', { class: 'tools' },
+          el('button', { class: `btn sm ${S.tool === 'draw' ? 'on' : ''}`, 'aria-pressed': String(S.tool === 'draw'), title: 'Draw on the court (D). X clears.', onclick: () => setTool('draw') }, icon('pencil'), 'Draw'),
+          el('button', { class: `btn sm ${S.tool === 'measure' ? 'on' : ''}`, 'aria-pressed': String(S.tool === 'measure'), title: 'Measure a distance (M)', onclick: () => setTool('measure') }, icon('ruler'), 'Measure'),
+          S.drawings.length ? el('button', { class: 'icon-btn', title: 'Clear ink (X)', 'aria-label': 'Clear ink', onclick: () => { S.drawings = []; renderControls(); } }, icon('eraser')) : null),
+        el('span', { class: 'vsep' }),
+        layersBtn));
+    reanchorMenu('layers', layersBtn);
   }
 
   function setTool(t) {
@@ -246,10 +253,11 @@ export async function openReplay(root, clipId) {
   function viewButtons() {
     const wrap = el('div', { class: 'view-buttons' });
     const draw = () => wrap.replaceChildren(...[
-      el('button', { class: `seg ${view.mode === '2d' ? 'on' : ''}`, onclick: () => setMode('2d'), title: 'Top-down (V)' }, '2D'),
-      el('button', { class: `seg ${view.mode === '3d' ? 'on' : ''}`, onclick: () => setMode('3d'), title: 'Broadcast-style 3D, drag to orbit (V)' }, '3D'),
-      el('button', { class: 'seg', onclick: () => view.reset(), title: 'Reset camera (double-click)' }, '⌖'),
-      info.video ? el('button', { class: 'seg', title: 'Court / split / video', onclick: cycleLayout }, '▣ video') : null].filter(Boolean));
+      el('div', { class: 'segmented' },
+        el('button', { class: view.mode === '2d' ? 'on' : '', onclick: () => setMode('2d'), title: 'Top-down (V)' }, '2D'),
+        el('button', { class: view.mode === '3d' ? 'on' : '', onclick: () => setMode('3d'), title: 'Broadcast-style 3D, drag to orbit (V)' }, '3D')),
+      el('button', { class: 'icon-btn glass', onclick: () => view.reset(), title: 'Reset camera (double-click)', 'aria-label': 'Reset camera' }, icon('locate-fixed')),
+      info.video ? el('button', { class: 'btn sm glass', title: 'Court / split / video', onclick: cycleLayout }, icon('columns-2'), 'Video') : null].filter(Boolean));
     const setMode = (m) => { view.mode = m; localStorage.setItem('cr.mode', m); view.reset(); draw(); };
     viewButtons.redraw = draw;
     draw();
@@ -369,7 +377,7 @@ export async function openReplay(root, clipId) {
     if (e.target.matches('input, select, textarea')) return;
     const k = e.key;
     const handled = () => e.preventDefault();
-    if (k === ' ') { handled(); setPlaying(!S.playing); } else if (k === 'ArrowLeft') { handled(); seek(S.t - (e.shiftKey ? 1 : 5)); } else if (k === 'ArrowRight') { handled(); seek(S.t + (e.shiftKey ? 1 : 5)); } else if (k === ',') seek(S.t - 1 / model.fps);
+    if (k === ' ') { handled(); if (document.activeElement?.tagName === 'BUTTON') document.activeElement.blur(); setPlaying(!S.playing); } else if (k === 'ArrowLeft') { handled(); seek(S.t - (e.shiftKey ? 1 : 5)); } else if (k === 'ArrowRight') { handled(); seek(S.t + (e.shiftKey ? 1 : 5)); } else if (k === ',') seek(S.t - 1 / model.fps);
     else if (k === '.') seek(S.t + 1 / model.fps);
     else if (k === 'ArrowUp') { handled(); S.speed = SPEEDS[Math.min(SPEEDS.length - 1, SPEEDS.indexOf(S.speed) + 1)]; renderControls(); } else if (k === 'ArrowDown') { handled(); S.speed = SPEEDS[Math.max(0, SPEEDS.indexOf(S.speed) - 1)]; renderControls(); } else if (k === 'Home') seek(0);
     else if (k === 'End') seek(model.duration);
@@ -714,7 +722,7 @@ export async function openReplay(root, clipId) {
       el('div', { class: 'player-card', style: { '--team': colour } },
         el('div', { class: 'pc-num' }, t.number || '·'),
         el('div', {}, el('div', { class: 'pc-name' }, model.label(k)), el('div', { class: 'pc-sub' }, `${team ? model.info[team].name : t.role}${t.position ? ` · ${t.position}` : ''} · track ${t.track_id}`)),
-        el('button', { class: 'icon-btn', title: 'Deselect (Esc)', onclick: () => select(null) }, '✕')),
+        el('button', { class: 'icon-btn', title: 'Deselect (Esc)', 'aria-label': 'Deselect', onclick: () => select(null) }, icon('x'))),
       el('div', { class: 'big-stats' }, big('mph now', 'speed'), big('ft so far', 'dist'), big('to nearest opp.', 'near')),
       el('div', { class: 'spark-wrap' }, el('div', { class: 'spark-label' }, 'Speed over the clip (mph) — click to seek'), spark),
       b ? el('div', { class: 'stat-grid' },
@@ -723,9 +731,9 @@ export async function openReplay(root, clipId) {
           ['Distance', `${b.distance_ft} ft`], ['Avg / top speed', `${b.avg_mph ?? '–'} / ${b.top_mph ?? '–'} mph`], ['Sprinting (≥15 mph)', `${b.sprint_s} s`], ['On screen', `${b.seconds} s`]]
           .map(([kk, v]) => el('div', {}, el('small', {}, kk), el('b', {}, v)))) : null,
       el('div', { class: 'btn-row' },
-        el('button', { class: 'btn', onclick: () => { S.layers.heat = 'player'; S._heatKey = null; renderControls(); } }, '🔥 Heatmap'),
-        el('button', { class: `btn ${S.focus ? 'on' : ''}`, onclick: () => { S.focus = !S.focus; renderSide(); } }, S.focus ? 'Unfocus' : '◎ Focus (dim others)'),
-        el('button', { class: 'btn', onclick: () => { S.layers.trails = true; S.trailSeconds = S.trailSeconds === 2 ? 6 : 2; renderControls(); } }, '〰 Long trail')),
+        el('button', { class: 'btn sm', onclick: () => { S.layers.heat = 'player'; S._heatKey = null; renderControls(); } }, icon('flame'), 'Heatmap'),
+        el('button', { class: `btn sm ${S.focus ? 'on' : ''}`, onclick: () => { S.focus = !S.focus; renderSide(); } }, icon('target'), S.focus ? 'Unfocus' : 'Focus (dim others)'),
+        el('button', { class: 'btn sm', onclick: () => { S.layers.trails = true; S.trailSeconds = S.trailSeconds === 2 ? 6 : 2; renderControls(); } }, icon('spline'), 'Long trail')),
       editPlayer(k));
     live = { k, spark };
     requestAnimationFrame(() => drawSpark());
@@ -841,7 +849,7 @@ export async function openReplay(root, clipId) {
           await api(`/api/clips/${clipId}`, { method: 'PATCH', json: { home: { ...model.info.away }, away: { ...model.info.home } } });
           await reload(false);
         } catch (err) { toast(err.message, 'error'); }
-      } }, '⇄ Swap team names/colours'),
+      } }, icon('arrow-left-right'), 'Swap team names/colours'),
       el('h4', {}, 'About this clip'),
       el('p', { class: 'note' }, `${model.info.source}. ${model.F} frames at ${model.fps.toFixed(2)} fps (${fmtTime(model.duration)}). ${model.T} tracks.`));
   }
@@ -860,8 +868,13 @@ export async function openReplay(root, clipId) {
     const a = el('a', { href: canvas.toDataURL('image/png'), download: `${clipId}-${frameNow()}.png` });
     a.click();
   }
+  function setRecLabel(on) {
+    recBtn.classList.toggle('recording', on);
+    recBtn.replaceChildren(icon(on ? 'square' : 'circle-dot'), on ? 'Stop' : 'Rec');
+  }
   function recordButton() {
-    recBtn = el('button', { class: 'btn ghost', title: 'Record the court to a WebM video. With a loop set, records the loop once.', onclick: () => (recorder && recorder.state === 'recording' ? stopRecording() : startRecording()) }, '● Rec');
+    recBtn = el('button', { class: 'btn ghost sm rec-btn', title: 'Record the court to a WebM video. With a loop set, records the loop once.', onclick: () => (recorder && recorder.state === 'recording' ? stopRecording() : startRecording()) });
+    setRecLabel(false);
     return recBtn;
   }
   function startRecording() {
@@ -874,14 +887,12 @@ export async function openReplay(root, clipId) {
     recorder.onstop = () => {
       const blob = new Blob(chunks, { type: 'video/webm' });
       el('a', { href: URL.createObjectURL(blob), download: `${clipId}.webm` }).click();
-      recBtn.classList.remove('recording');
-      recBtn.textContent = '● Rec';
+      setRecLabel(false);
       toast('Recording saved', 'ok');
     };
     if (S.loop) seekFrame(S.loop[0]);
     recorder.start(250);
-    recBtn.classList.add('recording');
-    recBtn.textContent = '■ Stop';
+    setRecLabel(true);
     setPlaying(true);
   }
   function stopRecording() { if (recorder && recorder.state === 'recording') recorder.stop(); setPlaying(false); }
@@ -980,9 +991,12 @@ export async function openReplay(root, clipId) {
   renderSide();
   canvas.focus();
   requestAnimationFrame(tick);
-  if (!localStorage.getItem('cr.seenHelp')) {
+  const hint = tip('cr.seenHelp', [el('b', {}, 'Tip: '), 'Space plays, V toggles 3D, click a player, press ', el('kbd', {}, '?'), ' for every shortcut.'], 'stage-tip');
+  if (hint) {
+    stage.append(hint);
     localStorage.setItem('cr.seenHelp', '1');
-    toast('Tip: Space plays, V toggles 3D, click a player, press ? for every shortcut.', 'info', 6000);
+    setTimeout(() => hint.classList.add('out'), 12000);
+    setTimeout(() => hint.remove(), 12500);
   }
   return () => {
     alive = false;
