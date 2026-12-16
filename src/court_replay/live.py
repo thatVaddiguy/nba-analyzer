@@ -69,6 +69,7 @@ class LiveSession:
         self.background = background
         self._job: _CalJob | None = None
         self._cuts = 0
+        self._hint: np.ndarray | None = None  # court->image guess after a jump (a prior for the search)
         self.detector_size = detector_size
         self.H: np.ndarray | None = None  # image -> court
         self.rims: dict[str, tuple[float, float]] = {}
@@ -161,7 +162,7 @@ class LiveSession:
         if not due:
             return None
         self._auto_tried = t
-        prior = None
+        prior = self._hint
         if self.H is not None:
             try:
                 prior = np.linalg.inv(self.H)
@@ -199,6 +200,7 @@ class LiveSession:
         self.calib_source, self.calib_score = "auto", round(fit.score, 3)
         self._auto_checked = self.last_t if self.last_t is not None else 0.0
         self._auto_tried = -1e9  # the retry throttle is for failures only
+        self._hint = None
         return {"source": "auto", "score": self.calib_score, "error_px": round(fit.error_px, 2),
                 "after": "start" if uncalibrated else "cut" if lost else "check"}
 
@@ -209,11 +211,50 @@ class LiveSession:
         self.distance.clear()
 
     # ------------------------------------------------------------- frames
-    def process(self, image: np.ndarray, t: float | None = None) -> dict:
+    def process(self, image: np.ndarray, t: float | None = None, shot: dict | None = None) -> dict:
+        """One frame. `shot` starts a new camera shot on this frame with a known
+        calibration: ``{"homography": court->image, "score": float}``."""
         with self.lock:
-            return self._process(image, t)
+            return self._process(image, t, shot)
 
-    def _process(self, image: np.ndarray, t: float | None = None) -> dict:
+    def jump(self, hint: np.ndarray | None = None) -> None:
+        """The source jumped (a seek, or skipped shots): forget the camera motion
+        and the tracks. An automatic calibration is found again (from `hint`, a
+        court->image homography likely close to the new picture's, when given);
+        one clicked by hand is kept."""
+        with self.lock:
+            self.motion = MotionEstimator()
+            self.tracker.reset()
+            self.history.clear()
+            self.owner = None
+            self.last_t = None
+            self._cuts += 1  # voids a background court search on the old picture
+            self._job = None
+            self._auto_tried = -1e9
+            self._hint = None if hint is None else np.asarray(hint, float)
+            if self.calib_source != "manual":
+                self.H, self.rims, self.stale = None, {}, False
+
+    def _start_shot(self, image: np.ndarray, shot: dict, t: float) -> dict:
+        from .extract.autocal import rim_pixels
+
+        h, w = image.shape[:2]
+        G = np.asarray(shot["homography"], float)
+        H = np.linalg.inv(G)
+        self.H = H / H[2, 2]
+        self.rims = rim_pixels(G, (w, h))
+        self.size = (w, h)
+        self.motion = MotionEstimator()
+        self.tracker.reset()
+        self._cuts += 1
+        self._job = None
+        self.stale = False
+        self.calib_source, self.calib_score = "auto", None if shot.get("score") is None else round(float(shot["score"]), 3)
+        self._auto_checked = t  # a fresh fit: the next re-check is RECHECK_S away
+        self._auto_tried = -1e9
+        return {"source": "auto", "score": self.calib_score, "error_px": None, "after": "shot"}
+
+    def _process(self, image: np.ndarray, t: float | None = None, shot: dict | None = None) -> dict:
         start = time.perf_counter()
         now = time.monotonic() if t is None else t
         if self.t0 is None:
@@ -222,6 +263,7 @@ class LiveSession:
         dt = 0.0 if self.last_t is None else max(0.0, t - self.last_t)
         self.last_t = t
         self.frames += 1
+        shot_rec = self._start_shot(image, shot, t) if shot else None
         h, w = image.shape[:2]
         if self.size and self.size != (w, h) and self.H is not None:
             # The client changed its frame size: rescale the calibration.
@@ -235,6 +277,8 @@ class LiveSession:
         people = dets.loc[dets.cls == "person"]
         boxes = people[["x1", "y1", "x2", "y2"]].to_numpy(float)
         out = {"t": round(t, 3), "frame": self.frames, "calibrated": self.H is not None, "players": [], "ball": None}
+        if shot_rec:
+            out["recalibrated"] = shot_rec
         if self.H is not None or self._job is not None:
             M = self.motion.step(image, boxes)
             if M is None:
@@ -254,7 +298,7 @@ class LiveSession:
         if self.auto:
             if out.get("lost"):
                 self.stale = True
-            rec = self._auto_step(image, boxes, t, lost=self.stale)
+            rec = None if shot_rec else self._auto_step(image, boxes, t, lost=self.stale)
             if rec:
                 self.stale = False
                 out["recalibrated"] = rec

@@ -18,7 +18,9 @@ while the server is reading a stream itself.
 | `record` | `on: bool` | start or stop keeping tracking (10 Hz) for a clip |
 | `reset` | | zero the running stats |
 | `save` | `title` | write the recording as a clip; replies `{"type": "saved", "id"}` |
-| `stream` | `url` or `video_id`, `every` | the server reads the source itself, in real time (it drops frames when it falls behind), processing every `every`-th frame. `url` is a YouTube link or an `rtsp`/`rtmp`/`http(s)`/`udp`/`srt` URL; `video_id` is a stored video |
+| `stream` | `url` or `video_id`, `every`, `wide_only` | the server reads the source itself, in real time (it drops frames when it falls behind), processing every `every`-th frame. `url` is a YouTube link or an `rtsp`/`rtmp`/`http(s)`/`udp`/`srt` URL; `video_id` is a stored video. With `wide_only` (default true) and a stored video whose shots were analysed, only wide shots are played |
+| `seek` | `t` (seconds) | jump to a time in a stored video or a downloaded/finite stream. Paused, the frame there is sent and analysed and the stream stays paused. A time inside a skipped shot lands on the next wide shot |
+| `seek_hint` | `t` | sent while a seek slider is dragged; the server ignores it |
 | `pause` | | pause a server-read stream; the server re-sends the frame it stopped on, then `paused` |
 | `resume` | | resume; after a `calibrate`, the frame it paused on is processed again first, as the anchor for camera tracking |
 | `stop_stream` | | stop reading the stream |
@@ -39,6 +41,8 @@ all lie on one line.
 | `recording`, `reset`, `saved`, `ended`, `paused` | acknowledgements |
 | `status` | `detail`: progress text, e.g. while a YouTube link is looked up |
 | `stream_info` | `title`, `is_live`, `source` (`youtube` or `local`) for a server-read stream |
+| `position` | `t`, `duration` (null when unknown or live), `seekable`, `paused`: about four times a second, and at once after a pause, resume or seek |
+| `shot` | `kind`, `start`, `end` (seconds): a new wide shot began; its first `result` has `recalibrated.after == "shot"` |
 | `error` | `detail` |
 
 In stream mode the server sends the picture as binary JPEG messages at the
@@ -84,7 +88,7 @@ motion since, and dropped if the camera cut in between.
 - `lost: true` appears when camera tracking failed: recalibrate. With
   `autocalibrate` on, players aren't placed until the court is found again.
 - `calib`: `{"source": "auto" | "manual", "score"}`, present once calibrated.
-- `recalibrated`: `{"source": "auto", "score", "error_px", "after": "start" | "cut" | "check"}`
+- `recalibrated`: `{"source": "auto", "score", "error_px", "after": "start" | "cut" | "check" | "shot"}` ("shot": the calibration saved for a new wide shot was applied)
   on a frame where the court was found automatically.
 
 

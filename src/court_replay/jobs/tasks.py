@@ -74,8 +74,41 @@ def autocalibrate_folder(folder: Path, info: dict, progress, every_s: float = 4.
             "score": round(float(np.mean(scores)), 3) if scores else None}
 
 
+def shots_folder(folder: Path, info: dict, progress) -> dict:
+    """Split the video into camera shots, calibrate each wide one, save shots.json and
+    merge one keyframe per wide shot into calibration.json (manual keyframes win)."""
+    from ..extract.calibration import Calibration
+    from ..extract.shots import analyse
+
+    shots = analyse(folder / info["file"], progress)
+    shots.save(folder)
+    fps = float(info["fps"])
+    found = shots.keyframes()
+    path = folder / "calibration.json"
+    old = Calibration.from_json(json.loads(path.read_text())).keyframes if path.exists() else []
+    manual = [k for k in old if k.source != "auto"]
+    new = [k for k in found if all(abs(k.frame - m.frame) > fps for m in manual)]
+    cal = Calibration(fps, sorted(manual + new, key=lambda k: k.frame))
+    if cal.keyframes:
+        path.write_text(json.dumps(cal.to_json(), indent=2))
+    elif path.exists():
+        path.unlink()  # only stale automatic keyframes were there
+    summary = shots.summary()
+    scores = [s.score for s in shots.wide() if s.calibrated and s.score is not None]
+    return {**summary, "found": len(found), "keyframes": len(cal.keyframes),
+            "score": round(float(np.mean(scores)), 3) if scores else None}
+
+
+def _shots_message(r: dict) -> str:
+    return (f"{r['wide']} wide shots of {r['shots']} ({r['wide_s']:.0f} s of {r['total_s']:.0f} s), "
+            f"court found in {r['calibrated']}")
+
+
 def autocalibrate(payload: dict, progress) -> dict:
     folder, info = _video(payload["video_id"])
+    if payload.get("mode", "shots") == "shots" and not payload.get("every_s"):
+        result = shots_folder(folder, info, progress)
+        return {"result": result, "message": _shots_message(result)}
     result = autocalibrate_folder(folder, info, progress, float(payload.get("every_s") or 4.0),
                                   float(payload.get("start") or 0.0), payload.get("end"))
     return {"result": result, "message": f"Court found in {result['found']} of {result['tried']} sampled frames"}
@@ -100,7 +133,7 @@ def youtube_download(payload: dict, progress) -> dict:
         raise
     # Calibration step: find the court so the video is ready to analyse.
     try:
-        result = autocalibrate_folder(folder, info, lambda f, m: progress(0.75 + 0.25 * f, m))
+        result = shots_folder(folder, info, lambda f, m: progress(0.75 + 0.25 * f, m))
     except Cancelled:
         result = None
     except Exception:  # noqa: BLE001 - the download itself succeeded
@@ -131,20 +164,65 @@ def extract_video(payload: dict, progress) -> dict:
     )
     clip_id = _new_id(Path(info.get("filename") or payload["video_id"]).stem)
     out = clips_root() / clip_id
+    shots = None
+    if body.get("wide_only", True):
+        from ..extract.shots import load_shots
+
+        shots = load_shots(folder)
     try:
-        extract(folder / info["file"], cal, out, opts, progress, detector=detector_for(opts.detector_size))
+        extract(folder / info["file"], cal, out, opts, progress, detector=detector_for(opts.detector_size),
+                shots=shots)
     except BaseException:
         shutil.rmtree(out, ignore_errors=True)
         raise
     return {"clip_id": clip_id, "message": "Done"}
 
 
+def wide_cut_video(payload: dict, progress) -> dict:
+    """Store a new video holding only the wide (full-court) shots of another one."""
+    from ..extract.calibration import Calibration
+    from ..extract.shots import load_shots, wide_cut
+    from ..extract.video import probe
+    from ..server import _new_id, videos_root
+
+    folder, info = _video(payload["video_id"])
+    shots = load_shots(folder)
+    if shots is None:
+        progress(0.0, "Finding the camera shots")
+        shots_folder(folder, info, lambda f, m: progress(0.6 * f, m))
+        shots = load_shots(folder)
+    progress(0.6, "Cutting out the wide shots")
+    stem = Path(info.get("filename") or payload["video_id"]).stem
+    vid = _new_id(f"{stem}-wide")
+    out = videos_root() / vid
+    out.mkdir(parents=True)
+    try:
+        new_shots = wide_cut(folder / info["file"], out / "video.mp4", shots)
+        new = probe(out / "video.mp4")
+        new.update({"id": vid, "filename": f"{stem} (wide shots)", "file": "video.mp4",
+                    "source": "wide_cut", "cut_from": payload["video_id"]})
+        if info.get("source_url"):
+            new["source_url"] = info["source_url"]
+        new_shots.n_frames = min(new_shots.n_frames, int(new["n_frames"]) or new_shots.n_frames)
+        new_shots.save(out)
+        kfs = new_shots.keyframes()
+        if kfs:
+            (out / "calibration.json").write_text(json.dumps(Calibration(float(new["fps"]), kfs).to_json(), indent=2))
+        (out / "info.json").write_text(json.dumps(new))
+    except BaseException:
+        shutil.rmtree(out, ignore_errors=True)
+        raise
+    s = new_shots.summary()
+    return {"video_id": vid, "message": f"Saved {s['wide']} wide shots ({s['total_s']:.0f} s) as a new video"}
+
+
 TASKS = {
     "extract": extract_video,
     "autocalibrate": autocalibrate,
     "youtube": youtube_download,
+    "wide_cut": wide_cut_video,
 }
 
 # Which queue each kind goes to: "gpu" work is detector-bound, "default" is
 # downloads and CPU work.
-POOLS = {"extract": "gpu", "autocalibrate": "default", "youtube": "default"}
+POOLS = {"extract": "gpu", "autocalibrate": "default", "youtube": "default", "wide_cut": "default"}
