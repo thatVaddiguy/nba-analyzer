@@ -39,6 +39,7 @@ from . import homography
 from .court_model import FLOOR, court_polylines
 
 WORK_W = 640  # search and mask resolution (pixels wide)
+_TWIN = 12.0  # Lab distance under which two colour clusters are one floor
 _MODEL = np.vstack(court_polylines(1.0))
 _MODEL_COARSE = np.vstack(court_polylines(2.0))
 
@@ -129,14 +130,18 @@ def _floor(image: np.ndarray, L: np.ndarray, tex: np.ndarray):
     _, _, centres = cv2.kmeans(sample, n_clusters, None,
                                (cv2.TERM_CRITERIA_EPS + cv2.TERM_CRITERIA_MAX_ITER, 30, 0.5), 2, cv2.KMEANS_PP_CENTERS)
     cls = np.linalg.norm(feat[:, :, None, :] - centres[None, None], axis=-1).argmin(-1)
+    # Lighting splits one wooden floor into two clusters a few units apart:
+    # each cluster brings its near twins along, or the floor falls apart in pieces.
+    near = np.linalg.norm(centres[:, None] - centres[None], axis=-1) < _TWIN
     seed, base, base_area = None, -1, 0
     for c in range(n_clusters):
-        m = ((cls == c) & smooth).astype(np.uint8)
+        m = (near[c][cls] & smooth).astype(np.uint8)
         m[: h // 4] = 0
         m = cv2.morphologyEx(m, cv2.MORPH_OPEN, np.ones((3, 3), np.uint8))
         n, lab_cc, st, centroids = cv2.connectedComponentsWithStats(m)
-        # A broadcast's floor sits in the middle and lower part; backdrops and stands sit higher.
-        ok = [i for i in range(1, n) if centroids[i, 1] > 0.42 * h]
+        # A broadcast's floor sits in the middle and lower part and reaches well down the
+        # picture; backdrops and stands sit higher.
+        ok = [i for i in range(1, n) if centroids[i, 1] > 0.42 * h and st[i, 1] + st[i, 3] > 0.7 * h]
         if not ok:
             continue
         i = max(ok, key=lambda j: st[j, 4])
@@ -144,7 +149,7 @@ def _floor(image: np.ndarray, L: np.ndarray, tex: np.ndarray):
             base_area, base, seed = st[i, 4], c, lab_cc == i
     if seed is None or base_area < 0.04 * h * w:
         return None
-    dist = np.linalg.norm(feat - centres[base], axis=-1)
+    dist = np.linalg.norm(feat[:, :, None, :] - centres[near[base]][None, None], axis=-1).min(-1)
     crowd = cv2.blur(tex.astype(np.float32), (int(25 * k) | 1,) * 2) > 0.3
     ck = int(5 * k) | 1
     region = cv2.morphologyEx(((~crowd) | (dist < 12)).astype(np.uint8) * 255, cv2.MORPH_OPEN, np.ones((ck, ck), np.uint8))
@@ -633,23 +638,37 @@ def _smooth_score(H: np.ndarray, target: _Target, sigma: float, floor_pts=None) 
 
 
 def optimise_camera(params, target: _Target, size, sigmas=(10.0, 5.0, 2.5), maxfev: int = 400, step=None,
-                    floor_pts=None):
-    """Continuous pan / tilt / zoom / position / image-centre search."""
-    x = np.asarray(params, float)
+                    floor_pts=None, free=None):
+    """Continuous pan / tilt / zoom / position / image-centre search.
+
+    `free` lists the parameters to optimise (all eight by default); the rest
+    keep their values, e.g. pan, tilt and zoom only for a known camera position.
+    """
+    full = np.asarray(params, float).copy()
     w = size[0]
+    free = np.arange(8) if free is None else np.asarray(free)
     step = np.array([2.0, 1.5, 0.12, 6.0, 8.0, 6.0, w / 30, w / 30]) if step is None else step
+    n = len(free)
+
+    def expand(q):
+        p = full.copy()
+        p[free] = q
+        return p
+
+    x = full[free]
     for sigma in sigmas:
-        def cost(p):
+        def cost(q):
+            p = expand(q)
             if not (2 < p[1] < 70 and 15 < p[4] < 260 and 5 < p[5] < 130 and abs(p[3]) < 40
                     and abs(p[6]) < w / 4 and abs(p[7]) < w / 4):
                 return 1.0
             return -_smooth_score(_camera(p, size), target, sigma, floor_pts)
-        simplex = np.vstack([x] + [x + np.eye(8)[i] * step[i] for i in range(8)])
+        simplex = np.vstack([x] + [x + np.eye(n)[i] * step[free][i] for i in range(n)])
         res = optimize.minimize(cost, x, method="Nelder-Mead",
                                 options={"initial_simplex": simplex, "maxfev": maxfev, "xatol": 0.05, "fatol": 1e-4})
         x = res.x
         step = step * 0.5
-    return x, -res.fun, step
+    return expand(x), -res.fun, step
 
 
 _COURT_RES = 0.1  # ft per cell of the court distance map
@@ -738,9 +757,13 @@ def _grid(position, size):
     return np.concatenate(out_p), np.concatenate(out_t), np.concatenate(out_f)
 
 
-def search(mask, top: int = 6, thorough: bool = False) -> list:
+def search(mask, top: int = 6, thorough: bool = False, camera=None) -> list:
     """Best camera hypotheses for a mask (or CourtView) with no prior: a coarse
-    grid, then continuous optimisation of the most promising distinct grid points."""
+    grid, then continuous optimisation of the most promising distinct grid points.
+
+    `camera` is a known camera position (court feet, z up): only pan, tilt and
+    zoom are then searched, which leaves far fewer wrong views to fall into.
+    """
     view = mask if isinstance(mask, CourtView) else CourtView(mask)
     mask = view.mask
     h, w = mask.shape
@@ -753,7 +776,7 @@ def search(mask, top: int = 6, thorough: bool = False) -> list:
     pick = np.random.default_rng(0).choice(len(xs), min(400, len(xs)), replace=False)
     samples = np.c_[xs[pick], ys[pick]].astype(float)
     grid = []
-    for position in _POSITIONS:
+    for position in (_POSITIONS if camera is None else (tuple(float(c) for c in camera),)):
         P, T, F = _grid(position, size)
         Hs = cameras(P, T, F, position, size)
         sc = np.concatenate([_search_scores(Hs[i : i + 2500], target, sigma) for i in range(0, len(Hs), 2500)])
@@ -784,11 +807,14 @@ def search(mask, top: int = 6, thorough: bool = False) -> list:
     smooth_target = _Target(mask, 30.0, view.visible)
     fp = view.floor_pts
     # A short first pass for every seed, then the full passes for the best three.
-    first = [optimise_camera(p, smooth_target, size, sigmas=(10.0,), maxfev=180, floor_pts=fp) for _, _, p in seeds]
+    free = None if camera is None else [0, 1, 2]
+    first = [optimise_camera(p, smooth_target, size, sigmas=(10.0,), maxfev=180, floor_pts=fp, free=free)
+             for _, _, p in seeds]
     first.sort(key=lambda r: -r[1])
     out = []
     for q, _, step in first if thorough else first[:3]:
-        q, score, _ = optimise_camera(q, smooth_target, size, sigmas=(5.0, 2.5), maxfev=300, step=step, floor_pts=fp)
+        q, score, _ = optimise_camera(q, smooth_target, size, sigmas=(5.0, 2.5), maxfev=300, step=step,
+                                      floor_pts=fp, free=free)
         H = _camera(q, size)
         if _plausible(H, size):
             out.append((score, H))
@@ -811,16 +837,25 @@ def _visible_landmarks(H: np.ndarray, size, margin: float = 0.02) -> dict:
 # on 40 hand-checked frames from NBA broadcasts every wrong fit scored 0.36 or
 # less. Pictures with no recognisable floor keep the stricter plain score.
 MIN_SCORE_FLOOR = 0.38
+
+# An NBA arena's main broadcast camera: on the centre line, about 110 ft back
+# from the near sideline and 40 ft up (median of the hand-labelled stills in
+# tests/data/calib_gt, give or take 20 ft, which the search tolerates).
+BROADCAST_CAMERA = (0.0, 135.0, 40.0)
+_SEARCH_ORDER = (BROADCAST_CAMERA, None)
 MIN_SCORE_PLAIN = 0.45
 
 
 def auto_calibrate(image: np.ndarray, boxes=None, prior: np.ndarray | None = None,
-                   min_score: float | None = None, thorough: bool | None = None) -> AutoFit | None:
+                   min_score: float | None = None, thorough: bool | None = None,
+                   camera=None) -> AutoFit | None:
     """Court -> image homography for a frame, or None when no court view is found.
 
     `boxes` are person boxes (x1, y1, x2, y2) to ignore; `prior` is a
     court->image homography for this frame's pixels (e.g. the previous frame's)
-    that is tried first. Coordinates in the result are in the image's pixels.
+    that is tried first; `camera` is the camera's position in court feet when
+    it is known (see `camera_position`), so that only where it points and its
+    zoom are searched. Coordinates in the result are in the image's pixels.
     """
     h, w = image.shape[:2]
     scale = WORK_W / w if w > WORK_W else 1.0
@@ -860,18 +895,26 @@ def auto_calibrate(image: np.ndarray, boxes=None, prior: np.ndarray | None = Non
         found = best_of([H for H, _ in lanes], [a for _, a in lanes])
         if found is not None and (best is None or found.score > best.score):
             best = found
-    if best is None or not best.ok(min_score):
-        found = best_of([H for _, H in search(view)])
-        if found is not None and (best is None or found.score > best.score):
-            best = found
+    # Where to look for the camera: the known position, else on a real floor a
+    # standard main-camera position first (three free parameters leave far fewer
+    # wrong views than eight), then anywhere.
+    if camera is not None:
+        positions = [camera]
+    elif view.visible is not None:
+        positions = list(_SEARCH_ORDER)
+    else:
+        positions = [None]
     if thorough is None:
         thorough = view.visible is None
-    if (best is None or not best.ok(min_score)) and thorough:
-        # Every seed optimised: a few seconds more. Off by default on real floors (live use);
-        # whole-video calibration turns it on.
-        found = best_of([H for _, H in search(view, thorough=True)])
-        if found is not None and (best is None or found.score > best.score):
-            best = found
+    for deep in (False, True) if thorough else (False,):
+        # thorough: every seed optimised, a few seconds more. Off by default on
+        # real floors (live use); whole-video calibration turns it on.
+        for position in positions:
+            if best is not None and best.ok(min_score):
+                break
+            found = best_of([H for _, H in search(view, thorough=deep, camera=position)])
+            if found is not None and (best is None or found.score > best.score):
+                best = found
     if best is None or not best.ok(min_score):
         return None
     H = np.linalg.inv(S) @ best.H
@@ -994,3 +1037,67 @@ def calibrate_video(path, n_frames: int, fps: float, every_s: float = 4.0, start
     if progress:
         progress(1.0, f"Court found in {len(found)} of {len(picks)} sampled frames")
     return found, len(picks)
+
+
+# ------------------------------------------------------- camera position
+def _aim(H: np.ndarray, C: np.ndarray, size) -> np.ndarray:
+    """(pan, tilt, log focal) for a camera at C that roughly matches the view H."""
+    w, h = size
+    X = homography.apply(np.linalg.inv(H), [[w / 2, h / 2], [w / 2 + 100, h / 2]])
+    d = np.r_[X[0], 0.0] - C
+    pan = np.degrees(np.arctan2(d[0], -d[1]))
+    tilt = np.degrees(np.arctan2(-d[2], np.hypot(d[0], d[1])))
+    # 100 px across the centre spans this many feet: focal from the distance.
+    f = 100.0 * np.linalg.norm(d) / max(np.linalg.norm(X[1] - X[0]), 1e-6)
+    return np.array([pan, tilt, np.log(np.clip(f, 0.2 * w, 12 * w))])
+
+
+def camera_position(fits, size, start=(0.0, 130.0, 45.0)):
+    """Where the camera stands (court feet, z up), from several fitted views.
+
+    One frame cannot tell a far camera zoomed in from a nearer one zoomed out,
+    but views at different pans and zooms from the same camera can: the
+    position that explains all of them (each with its own pan, tilt and zoom)
+    is found by least squares. Returns (position, rms error in pixels per
+    fit), or None with fewer than two usable fits.
+    """
+    w, h = size
+    us, vs = np.meshgrid(np.linspace(0.1, 0.9, 7) * w, np.linspace(0.45, 0.95, 5) * h)
+    grid = np.c_[us.ravel(), vs.ravel()]
+    views = []
+    for H in fits:
+        H = np.asarray(H, float)
+        if not _plausible(H, size):
+            continue
+        court = homography.apply(np.linalg.inv(H), grid)
+        ok = np.isfinite(court).all(1) & (np.abs(court[:, 0]) < 60) & (np.abs(court[:, 1]) < 40)
+        if ok.sum() >= 8:
+            views.append((H, court[ok], grid[ok]))
+    if len(views) < 2:
+        return None
+    C0 = np.asarray(start, float)
+    x0 = np.r_[C0, np.concatenate([_aim(H, C0, size) for H, _, _ in views])]
+
+    def residuals(x):
+        C = x[:3]
+        out = []
+        for i, (_, court, img) in enumerate(views):
+            pan, tilt, logf = x[3 + 3 * i: 6 + 3 * i]
+            G = cameras([pan], [tilt], [np.exp(logf)], C, size)[0]
+            out.append((homography.apply(G, court) - img).ravel())
+        r = np.concatenate(out)
+        return np.where(np.isfinite(r), r, 1e4)
+
+    lo = np.r_[[-40.0, 20.0, 8.0], np.tile([-180.0, 1.0, np.log(0.2 * w)], len(views))]
+    hi = np.r_[[40.0, 260.0, 120.0], np.tile([180.0, 80.0, np.log(15 * w)], len(views))]
+    x0 = np.clip(x0, lo + 1e-6, hi - 1e-6)
+    try:
+        res = optimize.least_squares(residuals, x0, bounds=(lo, hi), loss="soft_l1", f_scale=5.0, max_nfev=400)
+    except (ValueError, np.linalg.LinAlgError):
+        return None
+    r = res.fun.reshape(-1, 2)
+    rms, k = [], 0
+    for _, court, _ in views:
+        rms.append(float(np.sqrt((r[k: k + len(court)] ** 2).sum(1).mean())))
+        k += len(court)
+    return tuple(round(float(c), 1) for c in res.x[:3]), rms
