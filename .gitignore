@@ -9,3 +9,4 @@ data/
 !tests/data/
 .DS_Store
 .venv-mac/
+.claude/worktrees/
