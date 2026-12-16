@@ -50,10 +50,13 @@ export async function openLive(root, start = null) {
     ws.onclose = () => { setStatus('offline', 'bad'); S.waiting = false; };
     ws.onmessage = async (ev) => {
       if (typeof ev.data !== 'string') {
-        // Server-side stream: the frame arrives before its result.
+        // Server-side stream: frames come at the video's rate; results follow
+        // as the detector finishes them (on the newest frame it could take).
         const blob = new Blob([ev.data], { type: 'image/jpeg' });
         S.bitmapP = S.bitmapP.then(() => createImageBitmap(blob)).then((bm) => {
+          const old = S.streamBitmap;
           S.streamBitmap = bm; S.procW = bm.width; S.procH = bm.height; S.notice = '';
+          if (old && old !== bm && old !== S.calImage) old.close();
         }).catch(() => {});
         return;
       }

@@ -41,8 +41,18 @@ all lie on one line.
 | `stream_info` | `title`, `is_live`, `source` (`youtube` or `local`) for a server-read stream |
 | `error` | `detail` |
 
-In stream mode, each `result` comes right after a binary message holding the
-JPEG it refers to, so the browser can draw the overlay on exactly that frame.
+In stream mode the server sends the picture as binary JPEG messages at the
+source's frame rate (at most `COURT_REPLAY_DISPLAY_FPS`, default 30), whatever
+the detector manages. Each time the detector is free it takes the newest
+frame, and its `result` follows when it is ready, so the overlay can trail the
+picture by one detector pass. A slow detector lowers the overlay's update
+rate, never the video's.
+
+Court searches (`autocalibrate`) run in background threads
+(`COURT_REPLAY_LIVE_CALIBRATORS`, default 2, shared by all sessions) and take
+0.5–5 s of CPU. Frames keep flowing with the camera-tracked fit meanwhile. A
+fit found on an earlier frame is moved to the current one with the camera
+motion since, and dropped if the camera cut in between.
 
 ### result
 

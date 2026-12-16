@@ -72,3 +72,41 @@ def test_websocket_without_detector(monkeypatch):
     client = TestClient(server.create_app())
     with client.websocket_connect("/ws/live") as ws:
         assert ws.receive_json() == {"type": "error", "detail": "no detector"}
+
+
+def test_stream_plays_at_its_own_rate_while_a_slow_detector_keeps_up(tmp_path, monkeypatch):
+    """The picture isn't held back by the detector: frames go out at the video's
+    rate, and the detector works on the newest frame each time it is free."""
+    import json
+    import time
+
+    folder = server.videos_root() / "v"
+    folder.mkdir(parents=True)
+    _, dets, _ = render(folder / "v.mp4", seconds=2.0)  # 25 fps
+    (folder / "info.json").write_text(json.dumps({"id": "v", "file": "v.mp4"}))
+
+    class Slow(SequenceDetector):
+        def detect(self, frames):
+            time.sleep(0.15)  # a detector that manages ~6 frames a second
+            return super().detect(frames)
+
+    monkeypatch.setattr(server, "LIVE_DETECTOR_FACTORY", lambda: Slow(dets))
+    client = TestClient(server.create_app())
+    frames = results = 0
+    t0 = time.monotonic()
+    with client.websocket_connect("/ws/live") as ws:
+        ws.send_json({"type": "stream", "video_id": "v"})
+        while True:
+            m = ws.receive()
+            if m.get("bytes"):
+                frames += 1
+                continue
+            msg = json.loads(m["text"])
+            if msg["type"] == "result":
+                results += 1
+            elif msg["type"] == "ended":
+                break
+    took = time.monotonic() - t0
+    assert 40 <= frames <= 50  # every frame of the 2 s, 25 fps video was shown
+    assert 5 <= results <= 20  # the detector took what it could
+    assert took < 3.0  # in real time, not frames x 0.15 s
