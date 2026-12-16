@@ -844,7 +844,10 @@ def auto_calibrate(image: np.ndarray, boxes=None, prior: np.ndarray | None = Non
         best = None
         for fit, a in coarse[:3]:
             H = polish(fit.H, view, anchors=a)
-            fit = evaluate(H, view) if _plausible(H, size) else fit
+            if _plausible(H, size):
+                polished = evaluate(H, view)
+                if polished.score >= fit.score:  # polishing can wander off onto clutter
+                    fit = polished
             if best is None or fit.score > best.score:
                 best = fit
         return best

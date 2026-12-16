@@ -61,3 +61,4 @@ settings-2
 database
 tv-minimal-play
 flame
+cpu

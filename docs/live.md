@@ -36,13 +36,14 @@ all lie on one line.
 
 | `type` | Payload |
 | --- | --- |
-| `result` | one per processed frame, see below |
+| `result` | one per processed frame, see below. `H`, `rims` and `calib` are left out while no court is in view (`calibrated` false) |
 | `calibrated` | `ok`, `error_ft` (leave-one-out error; null with fewer than 5 points) |
 | `recording`, `reset`, `saved`, `ended`, `paused` | acknowledgements |
 | `status` | `detail`: progress text, e.g. while a YouTube link is looked up |
 | `stream_info` | `title`, `is_live`, `source` (`youtube` or `local`) for a server-read stream |
 | `position` | `t`, `duration` (null when unknown or live), `seekable`, `paused`: about four times a second, and at once after a pause, resume or seek |
 | `shot` | `kind`, `start`, `end` (seconds): a new wide shot began; its first `result` has `recalibrated.after == "shot"` |
+| `shots` | `complete`, `sorted_until`, `shots: [{start, end, kind}]` (seconds): the stored video's camera shots, at the start and again whenever the list grows while it is being sorted. `kind` is `wide`, `close`, `short`, `unknown` or `pending` |
 | `error` | `detail` |
 
 In stream mode the server sends the picture as binary JPEG messages at the

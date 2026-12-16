@@ -80,7 +80,9 @@ def shots_folder(folder: Path, info: dict, progress) -> dict:
     from ..extract.calibration import Calibration
     from ..extract.shots import analyse
 
-    shots = analyse(folder / info["file"], progress)
+    # The shot list is saved as it grows, so the overlay can skip close-ups at the
+    # start of a long video while the rest is still being sorted.
+    shots = analyse(folder / info["file"], progress, on_update=lambda partial: partial.save(folder))
     shots.save(folder)
     fps = float(info["fps"])
     found = shots.keyframes()

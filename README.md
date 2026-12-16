@@ -223,7 +223,16 @@ Then everything uses it:
 
 On the four real highlight clips, 20 of 23 wide shots were calibrated and
 every close-up was spotted. That covers about 85% of the wide-shot time.
-Sorting a 30 s clip takes 75–115 s on CPU, once, after download.
+
+Sorting runs in the background and in parallel: the video is read once for
+its cuts, and each shot is sorted as soon as it ends, by worker processes
+(`COURT_REPLAY_SHOT_WORKERS`, default: the cores but one, at most 8). The
+shot list is saved as it grows, so a long video can be watched straight away:
+the overlay skips the close-ups already found, the part not sorted yet plays
+as it is (hatched on the seek bar), and new shots are picked up as they come.
+A 30 s clip takes about 45 s with 3 workers (75 s with one); more cores make
+it proportionally faster. Videos downloaded before this existed show **Find
+camera shots** on the overlay's playback bar and in the Videos menu.
 `GET /api/videos/{id}/shots` lists the shots.
 
 Where it runs:

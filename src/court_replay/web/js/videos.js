@@ -43,7 +43,13 @@ function calibLabel(v) {
 /** "5 of 6 shots wide · 4 calibrated" for a video sorted into camera shots. */
 function shotsBadge(v) {
   const sh = v.shots;
-  if (!sh || !sh.shots) return null;
+  if (!sh || !sh.shots) {
+    return el('span', { class: 'badge muted', title: 'Camera shots not found yet: use “Find camera shots” in the … menu so the overlay can skip close-ups and replays' }, icon('scan'), 'Shots not sorted');
+  }
+  if (sh.complete === false) {
+    return el('span', { class: 'badge', title: 'Sorting into camera shots in the background. The overlay already skips the close-ups found so far.' },
+      icon('scan'), `Sorting shots · ${sh.wide} wide so far, up to ${fmtDuration(sh.sorted_s)}`);
+  }
   return el('span', { class: 'badge', title: `${sh.wide_s ?? '?'} s of wide play in ${sh.total_s ?? '?'} s. Overlay and extraction use the wide shots only.` },
     icon('scan'), `${sh.wide} of ${sh.shots} shot${sh.shots === 1 ? '' : 's'} wide · ${sh.calibrated} calibrated`);
 }
@@ -111,6 +117,7 @@ export function videoPanel(caps) {
         onclick: (e) => menu(more, [
           { icon: 'radio', label: 'Open in the live overlay', onClick: () => { location.hash = `#/live/video/${encodeURIComponent(v.id)}`; } },
           { icon: 'crosshair', label: 'Calibrate for a full replay', onClick: () => { location.hash = `#/calibrate/${encodeURIComponent(v.id)}`; } },
+          { icon: 'crosshair', label: v.shots ? 'Find camera shots again' : 'Find camera shots (skip close-ups)', hint: v.shots ? '' : 'Needed for “Wide shots only”', onClick: () => findShots(v) },
           v.shots && v.shots.wide ? { icon: 'scan', label: 'Save wide shots as new video', hint: `${v.shots.wide} wide shot${v.shots.wide === 1 ? '' : 's'}, ${v.shots.wide_s ?? '?'} s`, onClick: () => wideCut(v) } : null,
           v.source_url ? { icon: 'external-link', label: 'Open on YouTube', onClick: () => window.open(v.source_url, '_blank', 'noopener') } : null,
           { sep: true },
@@ -132,6 +139,14 @@ export function videoPanel(caps) {
           el('span', { class: 'grow' }),
           more));
     }));
+  }
+
+  async function findShots(v) {
+    try {
+      await api(`/api/videos/${encodeURIComponent(v.id)}/autocalibrate`, { method: 'POST', json: {} });
+      toast('Sorting the video into camera shots and finding the court in each wide one. This takes a few times the video length on CPU.', 'info', 7000);
+      poll();
+    } catch (err) { toast(err.message, 'error', 7000); }
   }
 
   async function wideCut(v) {

@@ -477,6 +477,7 @@ def create_app() -> FastAPI:
         folder, info = _video(vid)
         cal = folder / "calibration.json"
         info["calibration"] = json.loads(cal.read_text()) if cal.exists() else None
+        info["shots"] = _shots_summary(folder)
         return info
 
     def _shots_summary(folder: Path) -> dict | None:
@@ -627,7 +628,7 @@ def create_app() -> FastAPI:
             async with send_lock:
                 await ws.send_json(data)
 
-        async def run_stream(url: str, every: int, title: str | None = None, shots=None):
+        async def run_stream(url: str, every: int, title: str | None = None, shots_dir: Path | None = None):
             is_live = False
             if title:
                 await send_json({"type": "stream_info", "title": title, "is_live": False, "source": "local"})
@@ -666,12 +667,48 @@ def create_app() -> FastAPI:
             n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
             seekable = n_total > 0 and not is_live
             duration = n_total / fps if seekable else None
-            # A stored video that was sorted into shots plays only its wide shots,
-            # each starting with its own calibration.
-            wide_only = shots is not None and bool(shots.wide())
-            if wide_only:
-                await send_json({"type": "status", "detail": f"Playing the {len(shots.wide())} wide shots of "
-                                 f"{len(shots.shots)}; close-ups and other shots are skipped."})
+            # A stored video sorted into camera shots plays only its wide shots, each
+            # starting with its own calibration. The shot list may still be growing
+            # (sorting runs in the background): it is re-read as it changes, and the
+            # part not sorted yet plays as it is.
+            from .extract.shots import load_shots
+
+            wide_only = shots_dir is not None
+            shots = None
+            shots_seen = {"mtime": None, "checked": 0.0}
+
+            def skipped(shot) -> bool:
+                # A finished list with no wide shot at all plays everything.
+                if shot is None or shot.kind in ("wide", "pending") or (shots.complete and not shots.wide()):
+                    return False
+                return True
+
+            async def refresh_shots(force: bool = False) -> None:
+                nonlocal shots
+                now = time.monotonic()
+                if not wide_only or (shots is not None and shots.complete) or (not force and now - shots_seen["checked"] < 2.0):
+                    return
+                shots_seen["checked"] = now
+                path = shots_dir / "shots.json"
+                try:
+                    mtime = path.stat().st_mtime
+                except OSError:
+                    return
+                if mtime == shots_seen["mtime"]:
+                    return
+                new = await asyncio.to_thread(load_shots, shots_dir)
+                if new is None:
+                    return
+                shots_seen["mtime"], shots = mtime, new
+                await send_json({"type": "shots", "complete": new.complete,
+                                 "sorted_until": round(new.sorted_frames / fps, 3),
+                                 "shots": [{"start": round(x.start / fps, 3), "end": round(x.end / fps, 3), "kind": x.kind}
+                                           for x in new.shots]})
+
+            await refresh_shots(force=True)
+            if shots is not None:
+                more = "" if shots.complete else f" (still sorting: done up to {shots.sorted_frames / fps:.0f} s)"
+                await send_json({"type": "status", "detail": f"Playing the wide shots only; close-ups and replays are skipped{more}."})
             # The picture goes out at the source's rate (at most DISPLAY_FPS) whatever
             # the detector manages; the detector always takes the newest frame, and
             # its results follow as they are ready.
@@ -679,7 +716,7 @@ def create_app() -> FastAPI:
             last_jpg: bytes | None = None
             last_image = None
             busy: asyncio.Task | None = None
-            pos = {"n": 0, "sent": 0.0, "shot": None}  # next frame to read; last position sent; shot we're in
+            pos = {"n": 0, "sent": 0.0, "shot": None}  # next frame to read; last position sent; start of the shot we're in
 
             async def show(image):
                 nonlocal last_jpg, last_image
@@ -707,12 +744,18 @@ def create_app() -> FastAPI:
             async def go_to(frame: int) -> tuple[int, object] | None:
                 """Move the source to `frame` (the next wide shot from there, in
                 wide-only mode). Returns (frame, the shot it starts, if any)."""
-                shot = None
-                if wide_only:
-                    shot = shots.next_wide(frame)
-                    if shot is None:
+                shot = shots.at(frame) if shots is not None else None
+                if skipped(shot):
+                    # On to the next shot that plays: wide, or not sorted yet.
+                    nxt = next((x for x in shots.shots if x.start >= frame and not skipped(x)), None)
+                    if nxt is not None:
+                        frame, shot = nxt.start, nxt
+                    elif not shots.complete and shots.n_frames < max(n_total, 1):
+                        frame, shot = shots.n_frames, None  # past what has been sorted
+                    else:
                         return None
-                    frame = max(frame, shot.start)
+                if shot is not None and shot.kind != "wide":
+                    shot = None
                 if seekable:
                     frame = max(0, min(frame, n_total - 1))
                     await io(cap.set, cv2.CAP_PROP_POS_FRAMES, frame)
@@ -729,14 +772,14 @@ def create_app() -> FastAPI:
                 if busy and not busy.done():
                     await busy
                 inside = shots.at(frame) if shots is not None else None
-                hint = inside.homography if inside is not None and inside.homography else None
+                hint = inside.homography if inside is not None and inside.kind == "wide" and inside.homography else None
                 await asyncio.to_thread(session.jump, None if hint is None else np.asarray(hint, float))
                 pos["n"] = frame
                 ok, image = await io(cap.read)
                 if not ok:
                     return False
                 pos["n"] = frame + 1
-                pos["shot"] = inside
+                pos["shot"] = None if inside is None else inside.start
                 image = fit_width(image)
                 await show(image)
                 await asyncio.to_thread(session.follow, image)
@@ -751,7 +794,7 @@ def create_app() -> FastAPI:
                 return cv2.resize(image, (1280, int(h * 1280 / w))) if w > 1280 else image
 
             try:
-                if wide_only and shots.shots and shots.shots[0].kind != "wide":
+                if shots is not None and skipped(shots.at(0)):
                     if not await jump_to(0):
                         await send_json({"type": "ended"})
                         return
@@ -779,7 +822,10 @@ def create_app() -> FastAPI:
                             if running.is_set():
                                 break
                             poke.clear()
-                            await poke.wait()
+                            try:  # paused: still pick up shots sorted meanwhile, for the seek bar
+                                await asyncio.wait_for(poke.wait(), 2.0)
+                            except asyncio.TimeoutError:
+                                await refresh_shots()
                         if anchor["pending"] and last_image is not None:
                             anchor["pending"] = False
                             session.take_motion()  # calibrated on this very frame
@@ -790,7 +836,8 @@ def create_app() -> FastAPI:
                     # Keep to real time: drop frames we are behind on (grab skips
                     # decoding), and wait when a file or VOD runs ahead of the clock.
                     behind = (time.monotonic() - clock) - n / fps
-                    here = shots.at(n) if wide_only else None
+                    await refresh_shots()
+                    here = shots.at(n) if shots is not None else None
                     if behind > 2 / fps and not (here is not None and here.start == n):  # never drop a shot's first frame
                         ok = await io(cap.grab)
                         if not ok:
@@ -805,16 +852,15 @@ def create_app() -> FastAPI:
                             continue
                         except asyncio.TimeoutError:
                             pass
-                    if wide_only:
-                        if here is None or here.kind != "wide":
-                            # Skip the close-ups, replays, crowd: on to the next wide shot,
-                            # with no wait for the time skipped.
-                            if not await jump_to(n):
-                                await send_json({"type": "ended"})
-                                return
-                            clock = time.monotonic() - pos["n"] / fps
-                            await position(force=True)
-                            continue
+                    if skipped(here):
+                        # Skip the close-ups, replays, crowd: on to the next wide shot,
+                        # with no wait for the time skipped.
+                        if not await jump_to(n):
+                            await send_json({"type": "ended"})
+                            return
+                        clock = time.monotonic() - pos["n"] / fps
+                        await position(force=True)
+                        continue
                     ok, image = await io(cap.read)
                     if not ok:
                         if busy:
@@ -826,10 +872,12 @@ def create_app() -> FastAPI:
                     if n % show_every == 0:
                         await show(image)
                     starts = None
-                    if wide_only and here is not pos["shot"]:
+                    here_start = None if here is None else here.start
+                    entering = here_start != pos["shot"]
+                    pos["shot"] = here_start
+                    if entering and here is not None and here.kind == "wide":
                         # Into the next wide shot (a cut): from its first frame with its
                         # own calibration; if that frame was missed, from a good guess.
-                        pos["shot"] = here
                         if here.start == n and here.start_homography:
                             starts = here
                         else:
@@ -919,13 +967,11 @@ def create_app() -> FastAPI:
                         anchor["pending"] = False
                         ctl["seek"] = None
                         if data.get("video_id"):
-                            from .extract.shots import load_shots
-
                             folder, info = _video(str(data["video_id"]))
-                            shots = load_shots(folder) if data.get("wide_only", True) else None
                             stream_task = asyncio.create_task(run_stream(
                                 str(folder / info["file"]), max(1, int(data.get("every", 1))),
-                                title=info.get("filename") or info["id"], shots=shots))
+                                title=info.get("filename") or info["id"],
+                                shots_dir=folder if data.get("wide_only", True) else None))
                             continue
                         url = str(data.get("url", ""))
                         if not re.match(r"^(rtsp|rtmp|https?|udp|srt)://", url):

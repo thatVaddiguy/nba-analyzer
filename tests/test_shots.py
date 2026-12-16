@@ -205,3 +205,42 @@ def test_jobs_shots_endpoints_and_wide_cut(footage):
     ref.set(cv2.CAP_PROP_POS_FRAMES, 40)
     assert ok and np.abs(img.astype(int) - ref.read()[1].astype(int)).mean() < 8
     assert (new / "calibration.json").exists()
+
+
+def test_sorting_hands_out_partial_lists_and_matches_one_process(footage):
+    video, _, shots = footage
+    updates = []
+    import court_replay.extract.shots as mod
+
+    old = mod.SAVE_EVERY_S
+    mod.SAVE_EVERY_S = 0.0
+    try:
+        again = analyse(video, on_update=lambda sl: updates.append(ShotList.from_json(sl.to_json())), workers=1)
+    finally:
+        mod.SAVE_EVERY_S = old
+    assert again.complete and again.sorted_until is None
+    assert [(s.start, s.end, s.kind) for s in again.shots] == [(s.start, s.end, s.kind) for s in shots.shots]
+    assert updates and not updates[0].complete
+    assert any(s.kind == "pending" for u in updates for s in u.shots) or len(updates[0].shots) < 3
+    assert all(u.sorted_frames <= 80 for u in updates)
+
+
+def test_live_plays_past_what_is_sorted_and_picks_up_more(footage, monkeypatch):
+    video, dets, shots = footage
+    folder = server.videos_root() / "half"
+    folder.mkdir(parents=True)
+    (folder / "game.mp4").write_bytes(video.read_bytes())
+    (folder / "info.json").write_text(json.dumps({"id": "half", "file": "game.mp4"}))
+    # Only the first two shots sorted so far: the rest must still play.
+    partial = ShotList(shots.fps, CLOSE[1], shots.width, shots.height, shots.shots[:2], complete=False, sorted_until=CLOSE[1])
+    partial.save(folder)
+    monkeypatch.setattr(server, "LIVE_DETECTOR_FACTORY", lambda: SequenceDetector(dets))
+    client = TestClient(server.create_app())
+    with client.websocket_connect("/ws/live") as ws:
+        ws.send_json({"type": "stream", "video_id": "half"})
+        msgs = _messages(ws, lambda m: m["type"] == "ended")
+        first = next(m for k, m in msgs if k == "shots")
+        assert first["complete"] is False and first["sorted_until"] == pytest.approx(1.6)
+        positions = [m["t"] for k, m in msgs if k == "position"]
+        assert not any(1.04 < t <= 1.6 for t in positions), positions  # the close-up is skipped
+        assert max(positions) > 3.0  # and the unsorted end still plays

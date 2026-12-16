@@ -31,7 +31,9 @@ export async function openLive(root, start = null) {
   video.muted = true;
   const view = el('canvas', { class: 'live-view' });
   const overlay = el('canvas', { class: 'live-overlay' });
-  const radar = el('canvas', { class: 'radar', width: 280, height: 160 });
+  const radar = el('canvas', { class: 'radar', width: 564, height: 300 });
+  const radarNote = el('div', { class: 'radar-note' }, 'No court in view');
+  const radarBox = el('div', { class: 'radar-box' }, radar, radarNote);
   const banner = el('div', { class: 'live-banner' });
   const SOURCES = [
     ['camera', 'Camera', 'A webcam or capture card', () => camera()],
@@ -45,7 +47,7 @@ export async function openLive(root, start = null) {
   const picker = el('div', { class: 'source-picker' },
     el('div', { class: 'sp-head' }, el('h2', {}, 'Choose a source'), el('p', {}, 'Track players and the ball on top of any picture, then calibrate once on a wide shot.')),
     el('div', { class: 'sp-grid' }, SOURCES.map(([ic, label, hint, fn]) => el('button', { class: 'sp-card', onclick: fn }, el('span', { class: 'sp-icon' }, icon(ic)), el('b', {}, label), el('small', {}, hint)))));
-  const stage = el('div', { class: 'live-stage' }, video, view, overlay, radar, banner, picker);
+  const stage = el('div', { class: 'live-stage' }, video, view, overlay, banner, picker);
   const side = el('aside', { class: 'side live-side' });
   const controls = el('div', { class: 'controls live-controls' });
   // Playback transport: play/pause, seek slider (or LIVE badge), time.
@@ -65,7 +67,7 @@ export async function openLive(root, start = null) {
     el('header', { class: 'topbar' },
       brand(),
       el('nav', { class: 'crumbs', 'aria-label': 'Breadcrumb' }, el('a', { href: '#/' }, 'Library'), icon('chevron-right'), el('span', { class: 'clip-title' }, 'Live overlay')),
-      el('div', { class: 'top-actions' }, el('span', { class: 'status-dot', id: 'live-status' }, 'offline'))),
+      el('div', { class: 'top-actions' }, deviceChip(caps), el('span', { class: 'status-dot', id: 'live-status' }, 'offline'))),
     el('div', { class: 'replay-body' }, el('div', { class: 'replay-main' }, stage, el('div', { class: 'deck' }, transportBar, controls)), side)));
   const proc = document.createElement('canvas');
   const pctx = proc.getContext('2d');
@@ -115,6 +117,12 @@ export async function openLive(root, start = null) {
       } else if (msg.type === 'position') {
         S.pos = msg;
         if (S.resumeAt !== null && msg.seekable) { const t = S.resumeAt; S.resumeAt = null; if (t > 1) seekTo(t); }
+      } else if (msg.type === 'shots') {
+        // The video's camera shots (the list grows while sorting runs in the background).
+        S.hasShots = true;
+        S.shotsInfo = { complete: msg.complete, sortedUntil: msg.sorted_until };
+        S.shotMarks = msg.shots.map((m) => ({ start: m.start, end: m.end, kind: m.kind }));
+        S.marksDirty = true;
       } else if (msg.type === 'shot') {
         if (msg.kind === 'wide') S.wideOnly = true;
         if (Number.isFinite(msg.start) && !S.shotMarks.some((m) => Math.abs(m.start - msg.start) < 0.05)) { S.shotMarks.push({ start: msg.start, end: msg.end, kind: msg.kind }); S.marksDirty = true; }
@@ -183,7 +191,21 @@ export async function openLive(root, start = null) {
     video.srcObject = null; video.removeAttribute('src');
     send({ type: 'stream', every: 1, wide_only: S.widePref, ...payload });
     S.source = { label, kind: 'server', payload, stop: () => send({ type: 'stop_stream' }) };
+    S.hasShots = null;
+    if (payload.video_id) {
+      // Wide-only playback needs the video sorted into camera shots.
+      api(`/api/videos/${encodeURIComponent(payload.video_id)}`).then((v) => { S.hasShots = !!v.shots; }, () => { S.hasShots = null; });
+    }
     renderControls(); renderSide();
+  }
+  async function findShots() {
+    const id = S.source?.payload?.video_id;
+    if (!id) return;
+    try {
+      await api(`/api/videos/${encodeURIComponent(id)}/autocalibrate`, { method: 'POST', json: {} });
+      S.hasShots = 'running';
+      toast('Sorting this video into camera shots in the background. Shots already sorted are used straight away: close-ups and replays are skipped, and each wide shot starts calibrated. Keep watching; the seek bar fills in as it goes.', 'info', 9000);
+    } catch (err) { toast(err.message, 'error', 7000); }
   }
   function streamUrl() {
     const url = prompt('Stream URL read by the server: a YouTube link, or rtsp://, rtmp://, http(s):// (HLS), udp://, srt://', 'rtsp://');
@@ -232,9 +254,11 @@ export async function openLive(root, start = null) {
   function stopSource() {
     if (S.source) S.source.stop();
     S.source = null; S.streamBitmap = null; S.result = null; S.notice = ''; S.onPaused = null; S.paused = false;
-    S.pos = null; S.userPaused = false; S.scrubbing = false; S.wideOnly = false; S.shotMarks = []; S.marksDirty = true; S.resumeAt = null;
+    S.pos = null; S.userPaused = false; S.scrubbing = false; S.wideOnly = false; S.shotMarks = []; S.shotsInfo = null; S.marksDirty = true; S.resumeAt = null;
   }
   function toggleWideOnly() {
+    if (S.hasShots === false) { findShots(); return; }
+    if (S.hasShots === 'running') { toast('Still sorting the camera shots: see Videos on the home page', 'info'); return; }
     S.widePref = !S.widePref;
     localStorage.setItem('cr.liveWideOnly', S.widePref ? '1' : '0');
     if (S.source?.kind === 'server' && S.source.payload) {
@@ -298,12 +322,33 @@ export async function openLive(root, start = null) {
     const pb = playback();
     transportBar.classList.toggle('hidden', !S.source);
     tWide.classList.toggle('hidden', !(S.source?.kind === 'server' && S.source.payload?.video_id));
-    tWide.classList.toggle('on', S.widePref);
-    tWide.setAttribute('aria-pressed', String(S.widePref));
+    const sorted = S.hasShots !== false && S.hasShots !== 'running';
+    tWide.classList.toggle('on', S.widePref && sorted);
+    tWide.setAttribute('aria-pressed', String(S.widePref && sorted));
+    const pct = S.shotsInfo && !S.shotsInfo.complete && pb?.duration ? Math.round(100 * S.shotsInfo.sortedUntil / pb.duration) : null;
+    const wideText = S.hasShots === false ? 'Find camera shots' : S.hasShots === 'running' ? 'Sorting shots…' : pct !== null ? `Wide shots only · sorted ${pct}%` : 'Wide shots only';
+    if (tWide.dataset.text !== wideText) {
+      tWide.dataset.text = wideText;
+      tWide.replaceChildren(icon('scan'), wideText);
+      tWide.title = S.hasShots === false
+        ? 'This video is not sorted into camera shots yet, so close-ups and replays play too. Click to sort it (runs in the background), so they are skipped and each wide shot starts calibrated.'
+        : 'Skip camera shots that are not wide court views. Restarts the stream.';
+    }
     if (S.marksDirty || (pb && pb.duration !== lastT.marksFor)) {
       S.marksDirty = false; lastT.marksFor = pb?.duration;
-      tMarks.replaceChildren(...(pb?.duration ? S.shotMarks.filter((m) => m.start > 0.05).map((m) => el('span', {
-        class: `seek-mark ${m.kind || ''}`, title: `${m.kind || 'Shot'} shot from ${fmtTime(m.start)}`, style: { left: `calc(7px + (100% - 14px) * ${Math.min(1, m.start / pb.duration)})` } })) : []));
+      const D = pb?.duration;
+      const at = (t) => `calc(7px + (100% - 14px) * ${Math.min(1, Math.max(0, t / D))})`;
+      const span = (a, b) => `calc((100% - 14px) * ${Math.max(0, Math.min(1, b / D) - Math.min(1, a / D))})`;
+      const SKIP = { close: 'Close-up', short: 'Too short', unknown: 'Not a court view' };
+      // Skipped shots are dimmed segments; wide shots start with a tick; the part
+      // not sorted yet is hatched.
+      const segs = D ? S.shotMarks.filter((m) => SKIP[m.kind] && Number.isFinite(m.end)).map((m) => el('span', {
+        class: 'seek-seg skip', title: `${SKIP[m.kind]} ${fmtTime(m.start)}–${fmtTime(m.end)}: skipped`, style: { left: at(m.start), width: span(m.start, m.end) } })) : [];
+      const ticks = D ? S.shotMarks.filter((m) => m.start > 0.05 && m.kind === 'wide').map((m) => el('span', {
+        class: 'seek-mark wide', title: `Wide shot from ${fmtTime(m.start)}`, style: { left: at(m.start) } })) : [];
+      const info = S.shotsInfo;
+      const todo = D && info && !info.complete ? [el('span', { class: 'seek-seg todo', title: `Not sorted into shots yet (sorting in the background): plays as it is`, style: { left: at(info.sortedUntil), width: span(info.sortedUntil, D) } })] : [];
+      tMarks.replaceChildren(...segs, ...todo, ...ticks);
     }
     const paused = pb ? pb.paused : false;
     if (paused !== lastT.paused) {
@@ -389,7 +434,7 @@ export async function openLive(root, start = null) {
     drawRadar();
     picker.classList.toggle('hidden', !!S.source);
     banner.textContent = S.notice && !S.calibrating ? S.notice : !S.source ? '' : S.calibrating ? 'Calibrating: pick a landmark on the right, click it in the picture. 4+ points, spread out.' :
-      S.result && !S.result.calibrated && S.auto ? 'Looking for the court lines… (or press “Calibrate” to click them)' :
+      S.result && !S.result.calibrated && S.auto ? 'No court in view: waiting for a wide shot (or press “Calibrate” to click the court lines)' :
       S.result && !S.result.calibrated ? 'Detecting. Press “Calibrate” to map the picture onto the court and turn on tracking and stats.' : '';
     banner.classList.toggle('hidden', !banner.textContent);
     requestAnimationFrame(frame);
@@ -406,7 +451,7 @@ export async function openLive(root, start = null) {
   function drawOverlay(s, ox, oy) {
     const r = S.result;
     const P = ([u, v]) => [ox + u * s, oy + v * s];
-    const Hi = r.H ? inv3(r.H) : null;
+    const Hi = r.H && r.calibrated ? inv3(r.H) : null;  // no court in view: draw none
     const C2I = (x, y) => { const q = applyH(Hi, [x, y]); return q[2] > 0 ? P(q) : null; };
     octx.lineCap = 'round';
     if (Hi && S.show.lines) {
@@ -512,8 +557,9 @@ export async function openLive(root, start = null) {
   }
 
   function drawRadar() {
-    radar.style.display = S.show.radar && S.result?.calibrated ? 'block' : 'none';
-    if (radar.style.display === 'none') return;
+    if (!S.show.radar || !radarBox.isConnected) return;
+    const on = !!S.result?.calibrated;
+    radarNote.classList.toggle('hidden', on);
     const c = radar.getContext('2d');
     const W = radar.width; const H = radar.height;
     const s = Math.min((W - 12) / 94, (H - 12) / 50);
@@ -521,19 +567,20 @@ export async function openLive(root, start = null) {
     c.clearRect(0, 0, W, H);
     c.fillStyle = 'rgba(12,17,24,0.85)'; c.fillRect(0, 0, W, H);
     c.fillStyle = '#b97f48'; c.fillRect(X(-47), Y(-25), 94 * s, 50 * s);
-    c.strokeStyle = 'rgba(255,255,255,0.8)'; c.lineWidth = 1;
+    c.strokeStyle = 'rgba(255,255,255,0.8)'; c.lineWidth = 2;
     for (const line of courtLines()) {
       c.beginPath();
       (line.closed ? [...line.pts, line.pts[0]] : line.pts).forEach(([x, y], i) => (i ? c.lineTo(X(x), Y(y)) : c.moveTo(X(x), Y(y))));
       c.stroke();
     }
     const r = S.result;
+    if (!on) return;
     for (const p of r.players) {
       c.fillStyle = colour(p.team);
-      c.beginPath(); c.arc(X(p.x), Y(p.y), S.selected === p.id ? 6 : 4.5, 0, 2 * Math.PI); c.fill();
-      c.strokeStyle = r.owner === p.id ? '#ff8c1a' : '#fff'; c.lineWidth = r.owner === p.id ? 2.5 : 1; c.stroke();
+      c.beginPath(); c.arc(X(p.x), Y(p.y), S.selected === p.id ? 11 : 8, 0, 2 * Math.PI); c.fill();
+      c.strokeStyle = r.owner === p.id ? '#ff8c1a' : '#fff'; c.lineWidth = r.owner === p.id ? 4 : 2; c.stroke();
     }
-    if (r.ball && r.ball.x !== undefined) { c.fillStyle = '#ff8c1a'; c.beginPath(); c.arc(X(r.ball.x), Y(r.ball.y), 3, 0, 2 * Math.PI); c.fill(); }
+    if (r.ball && r.ball.x !== undefined) { c.fillStyle = '#ff8c1a'; c.beginPath(); c.arc(X(r.ball.x), Y(r.ball.y), 6, 0, 2 * Math.PI); c.fill(); }
   }
 
   function updateTrails(r) {
@@ -711,6 +758,7 @@ export async function openLive(root, start = null) {
       el('div', {}, el('b', {}, fps ? fps.toFixed(1) : '–'), el('small', {}, 'overlay fps')),
       el('div', {}, el('b', {}, r ? `${r.proc_ms}` : '–'), el('small', {}, 'ms / frame on server')),
       el('div', {}, el('b', {}, S.serverStream ? '–' : S.latency ? `${Math.round(S.latency)}` : '–'), el('small', {}, 'ms round trip'))));
+    if (S.show.radar && S.source) body.append(el('h4', {}, 'Minimap'), radarBox);
     if (caps.live === false) body.append(el('div', { class: 'warn' }, `${caps.extract_detail} Live overlay needs the detector (the default "full" Docker image has it).`));
     const dev = deviceLabel(caps.compute);
     if (dev) body.append(el('div', { class: 'calib-line' }, el('small', {}, 'Detector: '), el('b', {}, dev)));
@@ -760,6 +808,20 @@ export async function openLive(root, start = null) {
 }
 
 // "Apple M2 Pro (Metal)", "NVIDIA L4", "CPU": where the detector runs.
+/** A chip saying where the detector runs: GPU (CUDA or Apple) or CPU. */
+function deviceChip(caps) {
+  const c = caps?.compute;
+  const kind = c?.device ? String(c.device).split(':')[0] : null;
+  const gpu = kind === 'cuda' || kind === 'mps';
+  const text = !kind ? (caps?.live === false ? 'No detector' : 'Device unknown') : gpu ? 'GPU' : 'CPU';
+  const name = deviceLabel(c);
+  const title = !kind
+    ? (caps?.live === false ? 'The detector is not installed in this server' : 'The server did not report its device (an inference service may still be starting)')
+    : `Detector runs on ${name}${gpu ? '' : '. A GPU (NVIDIA, or Apple M-series with scripts/mac-inference.sh) makes the overlay much faster.'}`;
+  return el('span', { class: `device-chip ${gpu ? 'gpu' : kind ? 'cpu' : 'none'}`, title },
+    icon('cpu'), el('b', {}, text), name && name !== text ? el('small', {}, name.replace(/ \(inference service\)$/, '')) : null);
+}
+
 function deviceLabel(c) {
   if (!c || !c.device) return null;
   const kind = String(c.device).split(':')[0];

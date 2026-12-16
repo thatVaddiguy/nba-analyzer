@@ -345,7 +345,9 @@ class LiveSession:
                 out["recalibrated"] = rec
                 out.pop("lost", None)
             out["calibrated"] = self.H is not None and not self.stale
-        if self.H is not None:
+        if self.H is not None and not self.stale:
+            # Only a court that is in view now: after a cut (or in a close-up) the
+            # old mapping is kept to search from, but not shown.
             out["calib"] = {"source": self.calib_source, "score": self.calib_score}
             out["H"] = np.round(self.H, 8).tolist()
             out["rims"] = {k: [round(v[0], 1), round(v[1], 1)] for k, v in self.rims.items()}

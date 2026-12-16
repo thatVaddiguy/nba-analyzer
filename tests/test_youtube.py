@@ -171,7 +171,7 @@ def _next_result(ws):
             frame = m["bytes"]
             continue
         msg = json.loads(m["text"])
-        if msg["type"] in ("position", "shot", "status"):
+        if msg["type"] in ("position", "shot", "shots", "status"):
             continue
         assert msg["type"] == "result", msg
         return frame, msg
@@ -185,7 +185,7 @@ def _next_json(ws, kind):
             msg = json.loads(m["text"])
             if msg["type"] == kind:
                 return msg
-            assert msg["type"] in ("position", "result", "shot", "status"), msg
+            assert msg["type"] in ("position", "result", "shot", "shots", "status"), msg
 
 
 def test_live_plays_a_stored_video_with_pause_and_calibrate(stored_video, monkeypatch):
