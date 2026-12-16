@@ -194,10 +194,43 @@ needs only some frames to be found. The tests also run
 real frames with their colours turned (purple paint to green, gold floor to
 blue) and expect the same fit.
 
+#### Highlight videos: camera shots
+
+Highlight reels cut between the wide game camera, close-ups, replays, the
+bench and the crowd, and a fit is lost at every cut. So after a download or
+upload the video is first split into **camera shots**:
+
+1. **Cuts** are found by comparing colour histograms of consecutive frames
+   (a cut scores 0.5 or more; ordinary panning about 0.08).
+2. **Each shot is sorted** by how much of the picture is court floor:
+   a wide game shot shows 15–72% floor, while a close-up on the floor fills
+   75% or more and a crowd or bench shot has almost none.
+3. **Each wide shot is calibrated** by trying a frame every 0.5 s until the
+   court is found. The camera motion then carries the fit back to the shot's
+   first frame, so the shot is covered from start to end.
+4. The result is saved as `shots.json`, and one or two keyframes per wide shot
+   go into `calibration.json`.
+
+Then everything uses it:
+
+- **Live overlay** plays only the wide shots (close-ups and replays are
+  skipped), and each one starts already calibrated, with no search and no
+  wrong fit carried over a cut.
+- **Extraction** skips detection on the other shots. Their frames stay in the
+  clip as empty frames, so the replay stays in step with the video.
+- **Save wide shots as a new video** (`POST /api/videos/{id}/wide_cut`) writes a
+  video with only the wide shots, back to back, already calibrated.
+
+On the four real highlight clips, 20 of 23 wide shots were calibrated and
+every close-up was spotted. That covers about 85% of the wide-shot time.
+Sorting a 30 s clip takes 75–115 s on CPU, once, after download.
+`GET /api/videos/{id}/shots` lists the shots.
+
 Where it runs:
 
-- **After every download and upload**: frames sampled every 4 s become "auto"
-  keyframes in `calibration.json`.
+- **After every download and upload**: the shot analysis above. `POST
+  /api/videos/{id}/autocalibrate` re-runs it; with `{"every_s": 4}` it samples
+  frames every 4 s instead, which is the old behaviour.
 - **On the calibration page**: **✨ Find court here** fits the current frame,
   and **✨ Whole video** samples the whole video. Auto keyframes show dashed
   lines and a ✨. Moving any point turns the keyframe into a manual one.

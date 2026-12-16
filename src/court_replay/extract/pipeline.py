@@ -71,7 +71,14 @@ def extract(
     opts: ExtractOptions | None = None,
     progress: Callable[[float, str], None] = _noop,
     detector: Detector | None = None,
+    shots=None,
 ) -> Clip:
+    """Turn a video window into a clip.
+
+    With `shots` (an extract.shots.ShotList), frames in close-ups, replays and
+    crowd shots are kept in the clip (so it stays in step with the video) but
+    get no detections or court mapping, and every shot start is a camera cut.
+    """
     opts = opts or ExtractOptions()
     info = probe(video)
     vfps = info["fps"]
@@ -115,7 +122,12 @@ def extract(
                         colour_rows.append((idx, row.x1, row.y1, row.x2, row.y2, *col))
             mine = mine.assign(frame=idx)
             det_tables.append(mine)
-            motions[idx] = motion.step(image, people)
+            if src in starts and idx > 0:
+                motion.prev = None  # a cut: don't chain the camera across it
+                motion.step(image, people)
+                motions[idx] = None
+            else:
+                motions[idx] = motion.step(image, people)
             if auto:
                 _auto_anchor(idx, src, image, people)
         batch.clear()
@@ -138,9 +150,25 @@ def extract(
             auto_kfs.append(kf)
             state["G"] = kf.homography
 
+    def skipped(src: int) -> bool:
+        shot = shots.at(src) if shots is not None else None
+        return shot is not None and shot.kind != "wide"
+
+    # Shot starts as they fall on the strided frames.
+    starts = set()
+    if shots is not None:
+        for shot in shots.shots:
+            first = max(shot.start, a)
+            first = a + -(-(first - a) // stride) * stride
+            if first < shot.end:
+                starts.add(first)
+    skipped_frames = 0
     for src, image in iter_frames(video, a, b, stride):
         source_frames.append(src)
         motions.append(None)
+        if skipped(src):
+            skipped_frames += 1
+            continue
         batch.append((src, image))
         if len(batch) >= 8:
             run_batch()
@@ -227,7 +255,8 @@ def extract(
         fps=fps,
         home=TeamMeta(opts.home_name, team_colours.get("home", DEFAULT_TEAM_COLOURS["home"])),
         away=TeamMeta(opts.away_name, team_colours.get("away", DEFAULT_TEAM_COLOURS["away"])),
-        source=f"Extracted from {Path(video).name}",
+        source=f"Extracted from {Path(video).name}" + (
+            f" ({skipped_frames} frames of close-ups and replays left out)" if skipped_frames else ""),
         n_frames=n,
         title=f"{opts.home_name} vs {opts.away_name} (footage)",
         players=players,

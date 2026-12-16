@@ -120,7 +120,7 @@ def stored_video(tmp_path, monkeypatch):
 
 
 def _wait(client, job_id):
-    for _ in range(200):
+    for _ in range(1200):  # the shot analysis after a download takes a few seconds
         job = client.get(f"/api/jobs/{job_id}").json()
         if job["state"] in ("done", "error"):
             return job
@@ -171,8 +171,21 @@ def _next_result(ws):
             frame = m["bytes"]
             continue
         msg = json.loads(m["text"])
+        if msg["type"] in ("position", "shot", "status"):
+            continue
         assert msg["type"] == "result", msg
         return frame, msg
+
+
+def _next_json(ws, kind):
+    """The next text message of this type (frames and position updates skipped)."""
+    while True:
+        m = ws.receive()
+        if m.get("text"):
+            msg = json.loads(m["text"])
+            if msg["type"] == kind:
+                return msg
+            assert msg["type"] in ("position", "result", "shot", "status"), msg
 
 
 def test_live_plays_a_stored_video_with_pause_and_calibrate(stored_video, monkeypatch):
@@ -199,7 +212,7 @@ def test_live_plays_a_stored_video_with_pause_and_calibrate(stored_video, monkey
                 break
         cal = calibration_json(0)["keyframes"][0]["points"]
         ws.send_json({"type": "calibrate", "points": cal, "width": 960, "height": 540})
-        assert ws.receive_json()["type"] == "calibrated"
+        _next_json(ws, "calibrated")
         ws.send_json({"type": "resume"})
         _, anchored = _next_result(ws)  # the frozen frame, re-processed as the anchor
         assert anchored["calibrated"]
@@ -210,6 +223,8 @@ def test_live_plays_a_stored_video_with_pause_and_calibrate(stored_video, monkey
                 break
             if m.get("text"):
                 msg = json.loads(m["text"])
+                if msg["type"] != "result":
+                    continue
                 assert msg["calibrated"]
                 n += 1
                 most = max(most, len(msg["players"]))

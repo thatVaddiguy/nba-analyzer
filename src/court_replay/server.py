@@ -400,13 +400,17 @@ def create_app() -> FastAPI:
 
     def _start_autocal_job(info: dict, body: dict | None = None) -> dict:
         body = body or {}
-        payload = {"video_id": info["id"], **{k: body[k] for k in ("every_s", "start", "end") if k in body}}
+        payload = {"video_id": info["id"], **{k: body[k] for k in ("every_s", "start", "end", "mode") if k in body}}
         return get_queue().enqueue("autocalibrate", payload, message="Waiting to find the court",
                                    video_id=info["id"], title=info.get("filename"))
 
     @app.post("/api/videos/{vid}/autocalibrate")
     def autocalibrate_video(vid: str, body: dict = Body(default={})):
-        """Find the court automatically in frames sampled every `every_s` seconds (a job)."""
+        """Find the court automatically (a job).
+
+        By default the video is split into camera shots and each wide shot is
+        calibrated (saved as shots.json too); with `every_s` frames sampled that
+        often are tried instead."""
         _, info = _video(vid)
         return _start_autocal_job(info, body)
 
@@ -451,6 +455,9 @@ def create_app() -> FastAPI:
                     scores = [k["score"] for k in auto if k.get("score") is not None]
                     info.update(calibrated=bool(kfs), keyframes=len(kfs), auto_keyframes=len(auto),
                                 calibration_score=round(float(np.mean(scores)), 2) if scores else None)
+                shots = _shots_summary(f)
+                if shots:
+                    info["shots"] = shots
                 out.append(info)
         return sorted(out, key=lambda v: -v["added"])
 
@@ -470,6 +477,32 @@ def create_app() -> FastAPI:
         cal = folder / "calibration.json"
         info["calibration"] = json.loads(cal.read_text()) if cal.exists() else None
         return info
+
+    def _shots_summary(folder: Path) -> dict | None:
+        from .extract.shots import load_shots
+
+        try:
+            shots = load_shots(folder)
+        except (ValueError, KeyError):
+            return None
+        return shots.summary() if shots else None
+
+    @app.get("/api/videos/{vid}/shots")
+    def video_shots(vid: str):
+        """The camera shots found in a video: kind (wide, close, unknown), frames and calibration."""
+        folder, _ = _video(vid)
+        if not (folder / "shots.json").exists():
+            raise HTTPException(404, "shots not analysed yet: run auto-calibration")
+        data = json.loads((folder / "shots.json").read_text())
+        data["summary"] = _shots_summary(folder)
+        return data
+
+    @app.post("/api/videos/{vid}/wide_cut")
+    def wide_cut_video(vid: str):
+        """Save the wide shots of a video as a new stored video (a job)."""
+        _, info = _video(vid)
+        return get_queue().enqueue("wide_cut", {"video_id": vid}, message="Waiting to cut the wide shots",
+                                   video_id=vid, title=info.get("filename"))
 
     @app.get("/api/videos/{vid}/file")
     def video_file(vid: str):
@@ -569,8 +602,8 @@ def create_app() -> FastAPI:
         _live_sessions[sid] = {"fps": 0.0, "proc_ms": 0.0}
         tick = {"t": None}
 
-        def process(image, t=None):
-            result = session.process(image) if t is None else session.process(image, t)
+        def process(image, t=None, shot=None):
+            result = session.process(image) if t is None else session.process(image, t, shot)
             now = time.monotonic()
             rec = _live_sessions.get(sid)
             if rec is not None:
@@ -585,13 +618,16 @@ def create_app() -> FastAPI:
         # then re-anchor camera tracking on exactly that frame.
         running = asyncio.Event()
         running.set()
+        poke = asyncio.Event()  # wakes a stream for a pause, resume or seek
+        ctl: dict = {"seek": None}
         anchor = {"pending": False}
 
         async def send_json(data):
             async with send_lock:
                 await ws.send_json(data)
 
-        async def run_stream(url: str, every: int, title: str | None = None):
+        async def run_stream(url: str, every: int, title: str | None = None, shots=None):
+            is_live = False
             if title:
                 await send_json({"type": "stream_info", "title": title, "is_live": False, "source": "local"})
             if youtube.is_youtube_url(url):
@@ -604,12 +640,22 @@ def create_app() -> FastAPI:
                 await send_json({"type": "stream_info", "title": meta["title"], "is_live": meta["is_live"],
                                  "duration": meta["duration"], "source": "youtube"})
                 url = meta["url"]
+                is_live = bool(meta["is_live"])
             cap = await asyncio.to_thread(cv2.VideoCapture, url)
             if not cap.isOpened():
                 await send_json({"type": "error", "detail": "could not open the stream"})
                 return
             fps = cap.get(cv2.CAP_PROP_FPS)
             fps = fps if 1 <= fps <= 120 else 30.0
+            n_total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT) or 0)
+            seekable = n_total > 0 and not is_live
+            duration = n_total / fps if seekable else None
+            # A stored video that was sorted into shots plays only its wide shots,
+            # each starting with its own calibration.
+            wide_only = shots is not None and bool(shots.wide())
+            if wide_only:
+                await send_json({"type": "status", "detail": f"Playing the {len(shots.wide())} wide shots of "
+                                 f"{len(shots.shots)}; close-ups and other shots are skipped."})
             # The picture goes out at the source's rate (at most DISPLAY_FPS) whatever
             # the detector manages; the detector always takes the newest frame, and
             # its results follow as they are ready.
@@ -617,6 +663,7 @@ def create_app() -> FastAPI:
             last_jpg: bytes | None = None
             last_image = None
             busy: asyncio.Task | None = None
+            pos = {"n": 0, "sent": 0.0, "shot": None}  # next frame to read; last position sent; shot we're in
 
             async def show(image):
                 nonlocal last_jpg, last_image
@@ -625,55 +672,164 @@ def create_app() -> FastAPI:
                 async with send_lock:
                     await ws.send_bytes(last_jpg)
 
-            async def analyse(image, t):
-                result = await asyncio.to_thread(process, image, t)
+            async def analyse(image, t, shot=None):
+                result = await asyncio.to_thread(process, image, t, shot)
                 await send_json({"type": "result", **result})
 
+            async def position(paused: bool = False, force: bool = False):
+                now = time.monotonic()
+                if force or now - pos["sent"] >= 0.25:
+                    pos["sent"] = now
+                    await send_json({"type": "position", "t": round(pos["n"] / fps, 3), "duration": duration,
+                                     "seekable": seekable, "paused": paused})
+
+            def shot_calibration(shot):
+                if shot is None or not shot.start_homography:
+                    return None
+                return {"homography": shot.start_homography, "score": shot.score}
+
+            async def go_to(frame: int) -> tuple[int, object] | None:
+                """Move the source to `frame` (the next wide shot from there, in
+                wide-only mode). Returns (frame, the shot it starts, if any)."""
+                shot = None
+                if wide_only:
+                    shot = shots.next_wide(frame)
+                    if shot is None:
+                        return None
+                    frame = max(frame, shot.start)
+                if seekable:
+                    frame = max(0, min(frame, n_total - 1))
+                    await asyncio.to_thread(cap.set, cv2.CAP_PROP_POS_FRAMES, frame)
+                return frame, (shot if shot is not None and frame == shot.start else None)
+
+            async def jump_to(frame: int) -> bool:
+                """Seek (or skip shots): the picture changes, so the session starts over
+                from the shot's calibration, or finds the court again."""
+                nonlocal busy
+                moved = await go_to(frame)
+                if moved is None:
+                    return False
+                frame, starts = moved
+                if busy and not busy.done():
+                    await busy
+                inside = shots.at(frame) if shots is not None else None
+                hint = inside.homography if inside is not None and inside.homography else None
+                await asyncio.to_thread(session.jump, None if hint is None else np.asarray(hint, float))
+                pos["n"] = frame
+                ok, image = await asyncio.to_thread(cap.read)
+                if not ok:
+                    return False
+                pos["n"] = frame + 1
+                pos["shot"] = inside
+                image = fit_width(image)
+                await show(image)
+                await analyse(image, frame / fps, shot_calibration(starts))
+                if starts is not None:
+                    await send_json({"type": "shot", "kind": starts.kind, "start": round(starts.start / fps, 3),
+                                     "end": round(starts.end / fps, 3)})
+                return True
+
+            def fit_width(image):
+                h, w = image.shape[:2]
+                return cv2.resize(image, (1280, int(h * 1280 / w))) if w > 1280 else image
+
             try:
-                n = 0
-                clock = time.monotonic()
+                if wide_only and shots.shots and shots.shots[0].kind != "wide":
+                    if not await jump_to(0):
+                        await send_json({"type": "ended"})
+                        return
+                clock = time.monotonic() - pos["n"] / fps
                 while True:
-                    if not running.is_set():
-                        # Show the frame we stopped on, then wait for the calibration.
-                        if busy:
+                    if not running.is_set() or ctl["seek"] is not None:
+                        # Paused (or a seek asked for): show where we are, wait for
+                        # resume; seeks while paused show their frame straight away.
+                        if busy and not busy.done():
                             await busy
-                        async with send_lock:
-                            if last_jpg is not None:
-                                await ws.send_bytes(last_jpg)
-                            await ws.send_json({"type": "paused"})
-                        await running.wait()
+                        if not running.is_set():
+                            async with send_lock:
+                                if last_jpg is not None:
+                                    await ws.send_bytes(last_jpg)
+                                await ws.send_json({"type": "paused"})
+                            await position(paused=True, force=True)
+                        while True:
+                            if ctl["seek"] is not None:
+                                target, ctl["seek"] = ctl["seek"], None
+                                if seekable and not await jump_to(int(round(target * fps))):
+                                    await send_json({"type": "ended"})
+                                    return
+                                await position(paused=not running.is_set(), force=True)
+                            if running.is_set():
+                                break
+                            poke.clear()
+                            await poke.wait()
                         if anchor["pending"] and last_image is not None:
                             anchor["pending"] = False
-                            await analyse(last_image, n / fps)
-                        clock = time.monotonic() - n / fps
+                            await analyse(last_image, pos["n"] / fps)
+                        clock = time.monotonic() - pos["n"] / fps
+                        await position(force=True)
+                    n = pos["n"]
                     # Keep to real time: drop frames we are behind on (grab skips
                     # decoding), and wait when a file or VOD runs ahead of the clock.
                     behind = (time.monotonic() - clock) - n / fps
-                    if behind > 2 / fps:
+                    here = shots.at(n) if wide_only else None
+                    if behind > 2 / fps and not (here is not None and here.start == n):  # never drop a shot's first frame
                         ok = await asyncio.to_thread(cap.grab)
                         if not ok:
                             await send_json({"type": "ended"})
                             return
-                        n += 1
+                        pos["n"] = n + 1
                         continue
                     if behind < 0:
-                        await asyncio.sleep(-behind)
+                        try:  # sleep, but wake for a pause or a seek
+                            await asyncio.wait_for(poke.wait(), -behind)
+                            poke.clear()
+                            continue
+                        except asyncio.TimeoutError:
+                            pass
+                    if wide_only:
+                        if here is None or here.kind != "wide":
+                            # Skip the close-ups, replays, crowd: on to the next wide shot,
+                            # with no wait for the time skipped.
+                            if not await jump_to(n):
+                                await send_json({"type": "ended"})
+                                return
+                            clock = time.monotonic() - pos["n"] / fps
+                            await position(force=True)
+                            continue
                     ok, image = await asyncio.to_thread(cap.read)
                     if not ok:
                         if busy:
                             await busy
                         await send_json({"type": "ended"})
                         return
-                    n += 1
-                    h, w = image.shape[:2]
-                    if w > 1280:
-                        image = cv2.resize(image, (1280, int(h * 1280 / w)))
+                    pos["n"] = n + 1
+                    image = fit_width(image)
                     if n % show_every == 0:
                         await show(image)
-                    if n % every == 0 and (busy is None or busy.done()):
+                    starts = None
+                    if wide_only and here is not pos["shot"]:
+                        # Into the next wide shot (a cut): from its first frame with its
+                        # own calibration; if that frame was missed, from a good guess.
+                        pos["shot"] = here
+                        if here.start == n and here.start_homography:
+                            starts = here
+                        else:
+                            if busy and not busy.done():
+                                await busy
+                            hint = np.asarray(here.homography, float) if here.homography else None
+                            await asyncio.to_thread(session.jump, hint)
+                    if starts is not None:
+                        # A new wide shot: process this very frame, with the shot's calibration.
+                        if busy and not busy.done():
+                            await busy
+                        busy = asyncio.create_task(analyse(image, n / fps, shot_calibration(starts)))
+                        await send_json({"type": "shot", "kind": starts.kind, "start": round(starts.start / fps, 3),
+                                         "end": round(starts.end / fps, 3)})
+                    elif n % every == 0 and (busy is None or busy.done()):
                         if busy is not None:
                             busy.result()  # surface an error from the last frame
                         busy = asyncio.create_task(analyse(image, n / fps))
+                    await position()
             finally:
                 if busy and not busy.done():
                     busy.cancel()
@@ -710,8 +866,15 @@ def create_app() -> FastAPI:
                         await send_json({"type": "autocalibrate", "on": session.auto})
                     elif kind == "pause":
                         running.clear()
+                        poke.set()
                     elif kind == "resume":
                         running.set()
+                        poke.set()
+                    elif kind == "seek":
+                        ctl["seek"] = max(0.0, float(data["t"]))
+                        poke.set()
+                    elif kind == "seek_hint":
+                        pass  # the browser seeked its own video: the motion tracker sees a cut
                     elif kind == "record":
                         session.recording = bool(data.get("on"))
                         await send_json({"type": "recording", "on": session.recording})
@@ -728,11 +891,15 @@ def create_app() -> FastAPI:
                             stream_task.cancel()
                         running.set()
                         anchor["pending"] = False
+                        ctl["seek"] = None
                         if data.get("video_id"):
+                            from .extract.shots import load_shots
+
                             folder, info = _video(str(data["video_id"]))
+                            shots = load_shots(folder) if data.get("wide_only", True) else None
                             stream_task = asyncio.create_task(run_stream(
                                 str(folder / info["file"]), max(1, int(data.get("every", 1))),
-                                title=info.get("filename") or info["id"]))
+                                title=info.get("filename") or info["id"], shots=shots))
                             continue
                         url = str(data.get("url", ""))
                         if not re.match(r"^(rtsp|rtmp|https?|udp|srt)://", url):
