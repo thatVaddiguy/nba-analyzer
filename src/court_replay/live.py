@@ -102,6 +102,12 @@ class LiveSession:
         self._auto_tried = -1e9  # t of the last failed attempt
         self._auto_checked = -1e9  # t of the last successful fit
         self.stale = False  # auto mode: the camera cut away and the court isn't found yet
+        # Camera motion followed on every frame of a server-read stream (follow()),
+        # between the frames the detector gets: fast pans stay tracked.
+        self._follow_lock = threading.Lock()
+        self._follower = MotionEstimator()
+        self._acc = np.eye(3)
+        self._acc_lost = False
 
     # ------------------------------------------------------------ control
     @property
@@ -211,11 +217,39 @@ class LiveSession:
         self.distance.clear()
 
     # ------------------------------------------------------------- frames
-    def process(self, image: np.ndarray, t: float | None = None, shot: dict | None = None) -> dict:
+    def follow(self, image: np.ndarray) -> None:
+        """Track the camera on a frame the detector may not see. A stream reader
+        calls this on every frame, then process(..., motion=take_motion()) on the
+        frames it analyses."""
+        with self._follow_lock:
+            M = self._follower.step(image)
+            if M is None:
+                self._acc_lost = True
+                self._follower = MotionEstimator()
+                self._follower.step(image)
+            else:
+                self._acc = M @ self._acc
+
+    def take_motion(self) -> tuple[np.ndarray, bool]:
+        """The camera motion followed since the last call, and whether it was lost."""
+        with self._follow_lock:
+            out = (self._acc, self._acc_lost)
+            self._acc, self._acc_lost = np.eye(3), False
+            return out
+
+    def _reset_follow(self) -> None:
+        with self._follow_lock:
+            self._follower = MotionEstimator()
+            self._acc, self._acc_lost = np.eye(3), False
+
+    def process(self, image: np.ndarray, t: float | None = None, shot: dict | None = None,
+                motion: tuple[np.ndarray, bool] | None = None) -> dict:
         """One frame. `shot` starts a new camera shot on this frame with a known
-        calibration: ``{"homography": court->image, "score": float}``."""
+        calibration: ``{"homography": court->image, "score": float}``. `motion`
+        is the camera motion from the last processed frame (from take_motion);
+        without it, it is measured between the two frames."""
         with self.lock:
-            return self._process(image, t, shot)
+            return self._process(image, t, shot, motion)
 
     def jump(self, hint: np.ndarray | None = None) -> None:
         """The source jumped (a seek, or skipped shots): forget the camera motion
@@ -224,6 +258,7 @@ class LiveSession:
         one clicked by hand is kept."""
         with self.lock:
             self.motion = MotionEstimator()
+            self._reset_follow()
             self.tracker.reset()
             self.history.clear()
             self.owner = None
@@ -254,7 +289,8 @@ class LiveSession:
         self._auto_tried = -1e9
         return {"source": "auto", "score": self.calib_score, "error_px": None, "after": "shot"}
 
-    def _process(self, image: np.ndarray, t: float | None = None, shot: dict | None = None) -> dict:
+    def _process(self, image: np.ndarray, t: float | None = None, shot: dict | None = None,
+                 motion: tuple[np.ndarray, bool] | None = None) -> dict:
         start = time.perf_counter()
         now = time.monotonic() if t is None else t
         if self.t0 is None:
@@ -279,8 +315,13 @@ class LiveSession:
         out = {"t": round(t, 3), "frame": self.frames, "calibrated": self.H is not None, "players": [], "ball": None}
         if shot_rec:
             out["recalibrated"] = shot_rec
-        if self.H is not None or self._job is not None:
-            M = self.motion.step(image, boxes)
+        if shot_rec:
+            pass  # this frame is the shot's anchor: no motion to apply
+        elif self.H is not None or self._job is not None:
+            if motion is not None:
+                M = None if motion[1] else motion[0]
+            else:
+                M = self.motion.step(image, boxes)
             if M is None:
                 self._cuts += 1  # voids a court search started before the cut
                 self._auto_tried = -1e9  # look for the court again straight away

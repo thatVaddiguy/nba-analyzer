@@ -50,7 +50,10 @@ source's frame rate (at most `COURT_REPLAY_DISPLAY_FPS`, default 30), whatever
 the detector manages. Each time the detector is free it takes the newest
 frame, and its `result` follows when it is ready, so the overlay can trail the
 picture by one detector pass. A slow detector lowers the overlay's update
-rate, never the video's.
+rate, never the video's. The camera motion is followed on every frame
+read (at most 30 a second, about 7 ms each on CPU), not only on the frames
+the detector gets, so fast pans keep the court; only a whip pan too fast to
+match frame to frame drops it until the court is found again.
 
 Court searches (`autocalibrate`) run in background threads
 (`COURT_REPLAY_LIVE_CALIBRATORS`, default 2, shared by all sessions) and take

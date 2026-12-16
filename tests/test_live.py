@@ -110,3 +110,38 @@ def test_stream_plays_at_its_own_rate_while_a_slow_detector_keeps_up(tmp_path, m
     assert 40 <= frames <= 50  # every frame of the 2 s, 25 fps video was shown
     assert 5 <= results <= 20  # the detector took what it could
     assert took < 3.0  # in real time, not frames x 0.15 s
+
+
+def test_followed_motion_matches_stepping_and_flags_cuts(tmp_path):
+    """follow() on every frame, take_motion() on the analysed ones: the camera
+    motion composes across the frames in between, and a cut marks it lost."""
+    from broadcast import camera_homography
+
+    shots = [(0, camera_homography(-6, 23, 900)), (20, camera_homography(16, 25, 1150))]
+    render(tmp_path / "v.mp4", seconds=1.2, shots=shots, pan_speed=2.0)
+    cap = cv2.VideoCapture(str(tmp_path / "v.mp4"))
+    frames = [cap.read()[1] for _ in range(30)]
+    s = LiveSession(detector=None, background=False)
+    from court_replay.extract.camera import MotionEstimator
+
+    ref = MotionEstimator()
+    ref.step(frames[0])
+    s.follow(frames[0])
+    s.take_motion()
+    total = np.eye(3)
+    for f in frames[1:10]:
+        total = ref.step(f) @ total
+        s.follow(f)
+    M, lost = s.take_motion()
+    assert not lost
+    pts = np.array([[100.0, 100.0], [800.0, 400.0]])
+    def apply(H, p):
+        q = np.c_[p, np.ones(len(p))] @ H.T
+        return q[:, :2] / q[:, 2:]
+    assert np.abs(apply(M, pts) - apply(total, pts)).max() < 1.0
+    assert np.allclose(s.take_motion()[0], np.eye(3))  # taken: starts again
+    for f in frames[10:25]:  # across the cut at frame 20
+        s.follow(f)
+    assert s.take_motion()[1]
+    s.jump()
+    assert not s.take_motion()[1]
