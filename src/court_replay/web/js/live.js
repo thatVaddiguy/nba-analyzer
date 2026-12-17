@@ -18,7 +18,7 @@ export async function openLive(root, start = null) {
     source: null, ws: null, waiting: false, result: null, sentAt: 0, latency: 0, fpsTimes: [],
     procW: PROC_W, procH: 540, calibrating: false, calPoints: {}, calActive: landmarks[0]?.name, calImage: null,
     recording: false, selected: null, serverStream: false, streamBitmap: null, bitmapP: Promise.resolve(), notice: '', onPaused: null,
-    show: { boxes: true, labels: 'speed', lines: true, rings: true, lanes: false, trails: true, radar: true, hull: false },
+    show: { boxes: true, labels: 'speed', lines: false, rings: true, lanes: false, trails: true, radar: true, hull: false },
     trails: new Map(), auto: caps.autocal !== false, calOpen: new Set(),
     // Playback: `pos` is the server's last position message (server streams);
     // `userPaused` is the viewer's pause (calibration pauses on its own too).

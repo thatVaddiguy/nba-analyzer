@@ -294,10 +294,12 @@ The court is found automatically (**✨ Auto court**). To place it by hand, pres
 **Calibrate**: the frame freezes so you can click four or more landmarks.
 Then the overlay follows the camera as it pans and draws on the video:
 
-- court lines, floor rings and boxes in team colours;
+- floor rings and boxes in team colours;
 - labels for speed, distance and tracker ID;
 - trails, spacing hulls and pass lanes;
-- a radar minimap.
+- a radar minimap;
+- the court lines, off by default (turn them on under **Layers** to check
+  the calibration).
 
 The side panel shows possession, passes, turnovers, spacing, the players in
 view and timings (overlay fps, server ms/frame, round trip).
